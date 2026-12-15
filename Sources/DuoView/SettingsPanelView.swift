@@ -12,7 +12,7 @@ struct SettingsPanelView: View {
     /// Set by the AppDelegate so resetting a color can detach the shared color panel.
     var onResetColor: ((WritableKeyPath<AppSettings, Color?>) -> Void)?
 
-    @Binding var activeColorKeyPath: WritableKeyPath<AppSettings, Color?>?
+    @ObservedObject var colorEditingState: ColorEditingState
 
     var body: some View {
         ScrollView {
@@ -196,7 +196,7 @@ struct SettingsPanelView: View {
                 onPickColor?(keyPath)
             } label: {
                 let color = settings[keyPath: keyPath] ?? AppSettings.defaultColor(for: keyPath)
-                let isActive = activeColorKeyPath == keyPath
+                let isActive = colorEditingState.activeKeyPath == keyPath
                 RoundedRectangle(cornerRadius: 5)
                     .fill(color)
                     .frame(width: 26, height: 18)
@@ -210,7 +210,7 @@ struct SettingsPanelView: View {
             .accessibilityLabel("\(title)颜色")
             .accessibilityValue(settings[keyPath: keyPath] == nil ? "跟随菜单栏" : "自定义颜色")
             .help(settings[keyPath: keyPath] == nil ? "跟随菜单栏" : "自定义颜色")
-            .accessibilityAddTraits(activeColorKeyPath == keyPath ? .isSelected : [])
+            .accessibilityAddTraits(colorEditingState.activeKeyPath == keyPath ? .isSelected : [])
         }
         .padding(.leading, indent ? 14 : 0)
         .padding(.vertical, 4)

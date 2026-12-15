@@ -20,7 +20,8 @@ final class AudioVolume {
     private var state = AudioSnapshot(level: nil, isMuted: false, isBluetooth: false)
     private var observedDevice = AudioObjectID(kAudioObjectUnknown)
     private var registeredVolume = false
-    private var registeredMuteAddresses: [AudioObjectPropertyAddress] = []
+    private var registeredOwnedObjects = false
+    private var registeredMuteElements: Set<UInt32> = []
 
     private lazy var deviceListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
         guard let self else { return }
@@ -49,7 +50,7 @@ final class AudioVolume {
         var deviceList = Self.deviceListAddress
         var restarted = Self.serviceRestartAddress
         AudioObjectAddPropertyListenerBlock(system, &defaultDevice, queue, deviceListener)
-        AudioObjectAddPropertyListenerBlock(system, &deviceList, queue, levelListener)
+        AudioObjectAddPropertyListenerBlock(system, &deviceList, queue, deviceListener)
         AudioObjectAddPropertyListenerBlock(system, &restarted, queue, serviceRestartListener)
         queue.async { [weak self] in
             guard let self else { return }
@@ -63,7 +64,7 @@ final class AudioVolume {
         var deviceList = Self.deviceListAddress
         var restarted = Self.serviceRestartAddress
         AudioObjectRemovePropertyListenerBlock(system, &defaultDevice, queue, deviceListener)
-        AudioObjectRemovePropertyListenerBlock(system, &deviceList, queue, levelListener)
+        AudioObjectRemovePropertyListenerBlock(system, &deviceList, queue, deviceListener)
         AudioObjectRemovePropertyListenerBlock(system, &restarted, queue, serviceRestartListener)
         removeDeviceListeners()
     }
@@ -92,6 +93,10 @@ final class AudioVolume {
 
     private static var volumeAddress: AudioObjectPropertyAddress {
         audioAddress(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioDevicePropertyScopeOutput)
+    }
+
+    private static var ownedObjectsAddress: AudioObjectPropertyAddress {
+        audioAddress(kAudioObjectPropertyOwnedObjects, kAudioDevicePropertyScopeOutput)
     }
 
     private static func muteAddress(_ element: UInt32) -> AudioObjectPropertyAddress {
@@ -135,51 +140,76 @@ final class AudioVolume {
         let main = muteAddress(kAudioObjectPropertyElementMain)
         if hasProperty(device, main) { return [main] }
 
-        var elements = preferredStereoElements(device)
-        if elements == nil { elements = [1, 2] }
-        guard let elements, !elements.isEmpty else { return [] }
-
-        let targets = elements.map { muteAddress($0) }
-        guard targets.allSatisfy({ hasProperty(device, $0) }) else { return [] }
-        return targets
+        let rawElements = preferredStereoElements(device) ?? [1, 2]
+        var seen = Set<UInt32>()
+        let uniqueElements = rawElements.filter { seen.insert($0).inserted }
+        return uniqueElements
+            .map { muteAddress($0) }
+            .filter { hasProperty(device, $0) }
     }
 
     private func removeDeviceListeners() {
         guard observedDevice != kAudioObjectUnknown else {
+            registeredOwnedObjects = false
             registeredVolume = false
-            registeredMuteAddresses.removeAll()
+            registeredMuteElements.removeAll()
             return
+        }
+        if registeredOwnedObjects {
+            var owned = Self.ownedObjectsAddress
+            AudioObjectRemovePropertyListenerBlock(observedDevice, &owned, queue, deviceListener)
         }
         if registeredVolume {
             var volume = Self.volumeAddress
             AudioObjectRemovePropertyListenerBlock(observedDevice, &volume, queue, levelListener)
         }
-        for address in registeredMuteAddresses {
-            var mutable = address
+        for element in registeredMuteElements {
+            var mutable = Self.muteAddress(element)
             AudioObjectRemovePropertyListenerBlock(observedDevice, &mutable, queue, levelListener)
         }
+        registeredOwnedObjects = false
         registeredVolume = false
-        registeredMuteAddresses.removeAll()
+        registeredMuteElements.removeAll()
     }
 
     private func reconcileObservedDevice() {
         let device = currentDevice
-        guard device != observedDevice else { return }
-        removeDeviceListeners()
-        observedDevice = device
+        if device != observedDevice {
+            removeDeviceListeners()
+            observedDevice = device
+        }
         guard device != kAudioObjectUnknown else { return }
 
-        let volume = Self.volumeAddress
-        if Self.hasProperty(device, volume) {
-            var mutable = volume
+        if !registeredOwnedObjects {
+            var owned = Self.ownedObjectsAddress
+            if Self.hasProperty(device, owned),
+               AudioObjectAddPropertyListenerBlock(device, &owned, queue, deviceListener) == noErr {
+                registeredOwnedObjects = true
+            }
+        }
+
+        let hasVolume = Self.hasProperty(device, Self.volumeAddress)
+        if hasVolume && !registeredVolume {
+            var mutable = Self.volumeAddress
             if AudioObjectAddPropertyListenerBlock(device, &mutable, queue, levelListener) == noErr {
                 registeredVolume = true
             }
+        } else if !hasVolume && registeredVolume {
+            var mutable = Self.volumeAddress
+            AudioObjectRemovePropertyListenerBlock(device, &mutable, queue, levelListener)
+            registeredVolume = false
         }
-        for address in Self.muteTargets(for: device) {
-            var mutable = address
+
+        let desiredElements = Set(Self.muteTargets(for: device).map { $0.mElement })
+        for removed in registeredMuteElements.subtracting(desiredElements) {
+            var mutable = Self.muteAddress(removed)
+            AudioObjectRemovePropertyListenerBlock(device, &mutable, queue, levelListener)
+            registeredMuteElements.remove(removed)
+        }
+        for added in desiredElements.subtracting(registeredMuteElements) {
+            var mutable = Self.muteAddress(added)
             if AudioObjectAddPropertyListenerBlock(device, &mutable, queue, levelListener) == noErr {
-                registeredMuteAddresses.append(address)
+                registeredMuteElements.insert(added)
             }
         }
     }

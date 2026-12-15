@@ -40,6 +40,8 @@ final class EnergyMonitor {
     private var history: [pid_t: [Sample]] = [:]
     private let sampleQueue = DispatchQueue(label: "DuoView.EnergyMonitor", qos: .utility)
     private var timer: Timer?
+    private var warmupTimer: Timer?
+    private var isRunning = false
     private var isCollecting = false
     private var latestSampleID = 0
     private var appliedSampleID = 0
@@ -49,17 +51,32 @@ final class EnergyMonitor {
     /// Starts background sampling once. Call on the main thread at launch.
     func start() {
         guard timer == nil else { return }
+        isRunning = true
         recordSample()
         let warmup = Timer(timeInterval: Self.warmupDelay, repeats: false) { [weak self] _ in
             self?.recordSample()
         }
         RunLoop.main.add(warmup, forMode: .common)
+        warmupTimer = warmup
         let timer = Timer(timeInterval: Self.sampleInterval, repeats: true) { [weak self] _ in
             self?.recordSample()
         }
         timer.tolerance = 2
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+    }
+
+    /// Stops sampling and discards history so a later enable starts cleanly.
+    func stop() {
+        isRunning = false
+        warmupTimer?.invalidate()
+        warmupTimer = nil
+        timer?.invalidate()
+        timer = nil
+        latestSampleID += 1
+        appliedSampleID = latestSampleID
+        isCollecting = false
+        history.removeAll()
     }
 
     /// GUI apps whose average CPU usage over the available history in the last ten minutes is
@@ -97,7 +114,7 @@ final class EnergyMonitor {
     }
 
     private func recordSample() {
-        guard !isCollecting else { return }
+        guard isRunning, !isCollecting else { return }
         isCollecting = true
         latestSampleID += 1
         let sampleID = latestSampleID
@@ -112,9 +129,8 @@ final class EnergyMonitor {
         sampleQueue.async { [weak self] in
             let sample = Self.collectProcessTicks(pids: candidatePIDs)
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.isRunning, sampleID > self.appliedSampleID else { return }
                 self.isCollecting = false
-                guard sampleID >= self.appliedSampleID else { return }
                 self.appliedSampleID = sampleID
                 self.mergeSample(cpuNow: sample.cpuTimestamp,
                                  windowNow: sample.windowTimestamp,

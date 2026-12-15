@@ -42,6 +42,16 @@ struct AudioOutput: Identifiable, Equatable {
         }
     }
 
+    static func uid(of device: AudioObjectID) -> String? {
+        var property = audioAddress(kAudioDevicePropertyDeviceUID)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(device, &property, 0, nil, &size, &value) == noErr else {
+            return nil
+        }
+        return value?.takeRetainedValue() as String?
+    }
+
     static func name(of device: AudioObjectID) -> String {
         var property = audioAddress(kAudioObjectPropertyName)
         var value: Unmanaged<CFString>?

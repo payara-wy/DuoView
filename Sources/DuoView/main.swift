@@ -62,16 +62,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .sink { [weak self] in
                 guard let self else { return }
                 self.meter.settingsDidChange()
-                if AppSettings.shared.showHeavyApps { EnergyMonitor.shared.start() }
+                if AppSettings.shared.showHeavyApps {
+                    EnergyMonitor.shared.start()
+                } else {
+                    EnergyMonitor.shared.stop()
+                }
                 self.drawIcon(self.monitor.snapshot)
             }
         if AppSettings.shared.showHeavyApps { EnergyMonitor.shared.start() }
         meter.startLiveUpdates()
         bluetooth.onConnect = { [weak self] symbol in self?.showConnected(symbol) }
-        NotificationCenter.default.addObserver(self, selector: #selector(screenDidSleep),
-                                               name: NSWorkspace.screensDidSleepNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(screenDidWake),
-                                               name: NSWorkspace.screensDidWakeNotification, object: nil)
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(self, selector: #selector(screenDidSleep),
+                             name: NSWorkspace.screensDidSleepNotification, object: nil)
+        wsCenter.addObserver(self, selector: #selector(screenDidWake),
+                             name: NSWorkspace.screensDidWakeNotification, object: nil)
         colorPanelObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification,
             object: NSColorPanel.shared,
@@ -84,8 +89,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         AppSettings.shared.refreshLaunchAtLoginStatus()
     }
 
-    @objc private func screenDidSleep() { meter.setPaused(true) }
-    @objc private func screenDidWake() { meter.setPaused(false) }
+    @objc private func screenDidSleep() {
+        meter.setPaused(true)
+        monitor.setPaused(true)
+    }
+
+    @objc private func screenDidWake() {
+        meter.setPaused(false)
+        monitor.setPaused(false)
+    }
 
     // MARK: - Menus & windows
 
@@ -116,10 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func openSettingsWindow() {
         AppSettings.shared.refreshLaunchAtLoginStatus()
         if settingsWindowController == nil {
-            var view = SettingsPanelView(activeColorKeyPath: Binding(
-                get: { [weak self] in self?.colorEditingState.activeKeyPath },
-                set: { [weak self] in self?.colorEditingState.activeKeyPath = $0 }
-            ))
+            var view = SettingsPanelView(colorEditingState: colorEditingState)
             view.onPickColor = { [weak self] keyPath in self?.pickColor(keyPath) }
             view.onResetColor = { [weak self] keyPath in self?.resetColor(keyPath) }
             let hosting = NSHostingController(rootView: view)
@@ -139,7 +148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func openAboutWindow() {
         let alert = NSAlert()
         alert.messageText = "Duo View"
-        alert.informativeText = "菜单栏电池、Wi-Fi 与音量图标，附 CPU / 内存活动条。\n\n原项目：Status Trio · 作者 lingyired\nhttps://github.com/lingyired/status-trio"
+        alert.informativeText = "菜单栏电池、Wi-Fi 与音量图标，附 CPU / 内存活动条。\n\nGitHub：https://github.com/payara-wy"
         alert.alertStyle = .informational
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
@@ -291,6 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         launchTimer?.invalidate()
         launchTimer = nil
         if let colorPanelObserver { NotificationCenter.default.removeObserver(colorPanelObserver) }
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
     }
 

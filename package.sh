@@ -40,6 +40,6 @@ hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$DMG" >/dev/null
 codesign --verify --deep --strict --verbose=2 "$MOUNT/DuoView.app"
 if [[ "$NOTARIZE" == "1" ]]; then
   spctl --assess --type execute --verbose=4 "$MOUNT/DuoView.app"
-  spctl --assess --type install --verbose=4 "$DMG"
+  spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG"
 fi
 echo "Packaged $DMG"

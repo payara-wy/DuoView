@@ -41,7 +41,7 @@ final class AppSettings: ObservableObject {
         case \.batteryLowColor: return defaultLowColor
         case \.batteryCriticalColor: return defaultCriticalColor
         case \.bluetoothVolumeColor: return defaultBluetoothVolumeColor
-        default: return .black
+        default: return Color(nsColor: .labelColor)
         }
     }
 
@@ -70,7 +70,8 @@ final class AppSettings: ObservableObject {
                 dimOpacity = clamped
                 return
             }
-            if abs(oldValue - clamped) >= 0.0001 {
+            if abs(lastPersistedDimOpacity - clamped) >= 0.0001 {
+                lastPersistedDimOpacity = clamped
                 defaults.set(clamped, forKey: Keys.dimOpacity)
             }
         }
@@ -139,6 +140,7 @@ final class AppSettings: ObservableObject {
     }
 
     private let defaults = UserDefaults.standard
+    private var lastPersistedDimOpacity: Double
 
     private init() {
         let d = defaults
@@ -148,8 +150,10 @@ final class AppSettings: ObservableObject {
         showHeavyApps = d.object(forKey: Keys.showHeavyApps) as? Bool ?? true
         volumeDisplayStyle = d.string(forKey: Keys.volumeDisplayStyle)
             .flatMap(VolumeDisplayStyle.init(rawValue:)) ?? .dots
-        dimOpacity = (d.object(forKey: Keys.dimOpacity) as? Double)
+        let initialDimOpacity = (d.object(forKey: Keys.dimOpacity) as? Double)
             .map(Self.clampedDimOpacity) ?? Self.defaultDimOpacity
+        dimOpacity = initialDimOpacity
+        lastPersistedDimOpacity = initialDimOpacity
         batteryColor = Self.color(from: d.string(forKey: Keys.batteryColor))
         batteryChargingColor = Self.color(from: d.string(forKey: Keys.batteryChargingColor))
         batteryPluggedInColor = Self.color(from: d.string(forKey: Keys.batteryPluggedInColor))

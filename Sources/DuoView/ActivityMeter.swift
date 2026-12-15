@@ -2,6 +2,7 @@
 // Copyright 2026 payara
 
 import AppKit
+import Dispatch
 
 /// Samples CPU and memory levels twice a second for the menu bar bars.
 /// The bars are drawn alongside the circular icon in a single pass by `StatusIcon`.
@@ -22,8 +23,11 @@ final class ActivityMeter {
     }
 
     private let cpuLoad = CPULoad()
-    private var timer: Timer?
+    private let sampleQueue = DispatchQueue(label: "DuoView.ActivityMeter", qos: .utility)
+    private var timer: DispatchSourceTimer?
     private var isPaused = false
+    private var sampleCPU = true
+    private var sampleMemory = true
     private(set) var cpu = 0.0
     private(set) var memory = 0.0
     private var isCPURevealed = true
@@ -77,7 +81,10 @@ final class ActivityMeter {
     /// Starts or stops the polling timer as the bar visibility settings change.
     func settingsDidChange() {
         let s = AppSettings.shared
-        if !s.showCPU { cpu = 0; cpuLoad.reset() }
+        if !s.showCPU {
+            cpu = 0
+            sampleQueue.async { [weak self] in self?.cpuLoad.reset() }
+        }
         if !s.showMemory { memory = 0 }
         updateSamplingState()
     }
@@ -85,35 +92,65 @@ final class ActivityMeter {
     func setPaused(_ paused: Bool) {
         isPaused = paused
         if paused {
-            timer?.invalidate()
-            timer = nil
+            stopTimer()
+            sampleQueue.async { [weak self] in self?.cpuLoad.reset() }
         } else {
             updateSamplingState()
         }
     }
 
+    private func stopTimer() {
+        timer?.cancel()
+        timer = nil
+    }
+
     private func updateSamplingState() {
         let s = AppSettings.shared
-        guard s.showCPU || s.showMemory, !isPaused else {
-            timer?.invalidate()
-            timer = nil
+        let showCPU = s.showCPU
+        let showMemory = s.showMemory
+        guard showCPU || showMemory, !isPaused else {
+            stopTimer()
+            sampleQueue.async { [weak self] in
+                self?.sampleCPU = false
+                self?.sampleMemory = false
+            }
             return
         }
-        guard timer == nil else { return }
-        sample()
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.sample() }
-        timer.tolerance = 0.05
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        if timer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: sampleQueue)
+            timer.schedule(deadline: .now(), repeating: .milliseconds(500), leeway: .milliseconds(150))
+            timer.setEventHandler { [weak self] in self?.sampleOnQueue() }
+            timer.resume()
+            self.timer = timer
+        }
+        sampleQueue.async { [weak self] in
+            self?.sampleCPU = showCPU
+            self?.sampleMemory = showMemory
+        }
     }
 
-    private func sample() {
-        let s = AppSettings.shared
-        var changed = false
-        if s.showCPU, let c = cpuLoad.read(), abs(c - cpu) >= 0.03 || c == 0 || c == 1 { cpu = c; changed = true }
-        if s.showMemory, let m = SystemMonitor.readMemory()?.fraction, abs(m - memory) >= 0.03 || m == 0 || m == 1 { memory = m; changed = true }
-        if changed { onChange?() }
+    private func sampleOnQueue() {
+        let cpuValue = sampleCPU ? cpuLoad.read() : nil
+        let memoryValue = sampleMemory ? SystemMonitor.readMemory()?.fraction : nil
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let s = AppSettings.shared
+            var changed = false
+            if s.showCPU, let c = cpuValue, c != self.cpu,
+               (abs(c - self.cpu) >= 0.03 || c == 0 || c == 1) {
+                self.cpu = c
+                changed = true
+            }
+            if s.showMemory, let m = memoryValue, m != self.memory,
+               (abs(m - self.memory) >= 0.03 || m == 0 || m == 1) {
+                self.memory = m
+                changed = true
+            }
+            if changed { self.onChange?() }
+        }
     }
 
-    deinit { timer?.invalidate() }
+    deinit {
+        timer?.cancel()
+    }
 }

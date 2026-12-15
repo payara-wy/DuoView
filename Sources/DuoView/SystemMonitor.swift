@@ -121,6 +121,20 @@ final class SystemMonitor: ObservableObject {
         sampleQueue.async { [weak self] in self?.refreshOnQueue() }
     }
 
+    func setPaused(_ paused: Bool) {
+        if paused {
+            timer?.invalidate()
+            timer = nil
+        } else {
+            guard timer == nil else { return }
+            refresh()
+            let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
+            timer.tolerance = 0.4
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+        }
+    }
+
     private func refreshOnQueue() {
         var next = latest
         next.battery = Self.readBattery()
@@ -214,7 +228,7 @@ final class SystemMonitor: ObservableObject {
 
 /// Each reader keeps its own previous sample, so separate users do not disturb each other.
 final class CPULoad {
-    private var lastTicks: (busy: UInt64, total: UInt64)?
+    private var lastTicks: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)?
 
     func reset() { lastTicks = nil }
 
@@ -231,10 +245,15 @@ final class CPULoad {
         }
         guard result == KERN_SUCCESS else { return nil }
         let (user, system, idle, nice) = load.cpu_ticks
-        let busy = UInt64(user) + UInt64(system) + UInt64(nice)
-        let total = busy + UInt64(idle)
-        defer { lastTicks = (busy, total) }
-        guard let last = lastTicks, total > last.total, busy >= last.busy else { return nil }
-        return min(max(Double(busy - last.busy) / Double(total - last.total), 0), 1)
+        defer { lastTicks = (user, system, idle, nice) }
+        guard let last = lastTicks else { return nil }
+        let dUser = UInt64(user &- last.user)
+        let dSystem = UInt64(system &- last.system)
+        let dIdle = UInt64(idle &- last.idle)
+        let dNice = UInt64(nice &- last.nice)
+        let dBusy = dUser + dSystem + dNice
+        let dTotal = dBusy + dIdle
+        guard dTotal > 0 else { return nil }
+        return min(max(Double(dBusy) / Double(dTotal), 0), 1)
     }
 }
