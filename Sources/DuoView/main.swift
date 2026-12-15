@@ -6,7 +6,7 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let monitor = SystemMonitor()
     private let meter = ActivityMeter()
-    private let colorOverlay = IconColorOverlayView()
+    private let iconView = StatusIconView()
     private let bluetooth = BluetoothAudio()
     private var flashTimer: Timer?
     private var flash: DeviceFlash?
@@ -17,12 +17,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var colorKeyPath: WritableKeyPath<AppSettings, Color?>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = NSStatusBar.system.statusItem(withLength: StatusIcon.statusItemLength())
         statusItem.autosaveName = "DuoView"
         if let button = statusItem.button {
-            colorOverlay.frame = button.bounds
-            colorOverlay.autoresizingMask = [.width, .height]
-            button.addSubview(colorOverlay)
+            button.image = nil
+            iconView.frame = button.bounds
+            iconView.autoresizingMask = [.width, .height]
+            button.addSubview(iconView)
             button.target = self
             button.action = #selector(handleClick)
             // Left click opens the battery panel, right click (or two-finger tap) the settings panel.
@@ -201,19 +202,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func drawIcon(_ snapshot: Snapshot) {
         let s = AppSettings.shared
-        statusItem.button?.image = StatusIcon.image(for: snapshot, flash: flash,
-                                                    reservedWidth: ActivityMeter.width(),
-                                                    launch: launch,
-                                                    cpu: meter.drawableCPU(),
-                                                    memory: meter.drawableMemory())
+        let length = StatusIcon.statusItemLength(reservedWidth: ActivityMeter.width())
+        if abs(statusItem.length - length) > 0.5 {
+            statusItem.length = length
+        }
         let tint = s.batteryTint(snapshot.battery)
         let volumeTint: NSColor? = snapshot.isBluetoothOutput
             ? s.bluetoothVolumeColor?.nsColor ?? AppSettings.defaultBluetoothVolumeColor.nsColor
             : s.volumeColor?.nsColor
-        colorOverlay.update(snapshot: snapshot, tint: tint, volumeTint: volumeTint,
-                            flash: flash, launch: launch,
-                            cpu: meter.drawableCPU(), memory: meter.drawableMemory(),
-                            cpuColor: s.cpuColor?.nsColor, memoryColor: s.memoryColor?.nsColor)
+        iconView.update(snapshot: snapshot, tint: tint, volumeTint: volumeTint,
+                        flash: flash, launch: launch,
+                        cpu: meter.drawableCPU(), memory: meter.drawableMemory(),
+                        cpuColor: s.cpuColor?.nsColor, memoryColor: s.memoryColor?.nsColor)
     }
 
     /// Springs the device symbol in with a small bounce, holds it, then eases back to Wi-Fi.

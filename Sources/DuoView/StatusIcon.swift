@@ -7,34 +7,41 @@ struct DeviceFlash {
     var scale: CGFloat = 1
 }
 
-/// Ring = battery, center = network, bottom = volume (dots or arc).
+/// Ring = battery, center = network, bottom = volume (dots or arc), right = CPU/memory bars.
 ///
-/// The status button receives a *template* image: the system recolors its alpha mask to match the
-/// actual menu bar background (wallpaper included), independent of the light/dark appearance.
-/// Colored parts — the battery tint, Bluetooth volume dots, and the connected-device flash — are
-/// drawn on top by `IconColorOverlayView`, because a template image flattens color.
+/// Rendered in a single crisp pass inside `StatusIconView` with a scalable 20x20 circular grid
+/// and 1:1 pixel-aligned activity bars.
 enum StatusIcon {
-    /// Size in the menu bar, in points. Change this to resize the whole icon.
-    static let displaySize: CGFloat = 24
-    /// The drawing code below uses a 20 x 20 grid.
+    /// Size in the menu bar, in points. Driven by AppSettings.shared.iconSize (16...36 pt).
+    static var displaySize: CGFloat { CGFloat(AppSettings.shared.iconSize) }
+    private static let horizontalPadding: CGFloat = 8
+    /// Logical coordinate grid for the circular icon.
     private static let side: CGFloat = 20
     private static let center = NSPoint(x: 10, y: 10)
     private static let radius: CGFloat = 8.7
-    private static func numberFont(size: CGFloat) -> NSFont {
-        let base = NSFont.systemFont(ofSize: size, weight: .bold)
-        return base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: size) } ?? base
-    }
     private static let dim: CGFloat = 0.28
-    // NSBezierPath's arc API takes degrees, matching the original project's angles after flipping Y.
     private static let volumeArcStartAngle: CGFloat = 238.18
     private static let volumeArcEndAngle: CGFloat = 300.88
     private static let volumeArcLineWidth: CGFloat = 1.65
 
-    /// A user color that is achromatic (black/white/gray) is drawn the way the template layer
-    /// works: white on a dark menu bar, black on a light one — so e.g. a black color stays
-    /// visible on a black bar. Real colors are drawn exactly as chosen, never adjusted.
+    static func statusItemLength(reservedWidth: CGFloat = ActivityMeter.width()) -> CGFloat {
+        displaySize + reservedWidth + horizontalPadding
+    }
+
+    private static func numberFont(size: CGFloat) -> NSFont {
+        let base = NSFont.systemFont(ofSize: size, weight: .bold)
+        return base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: size) } ?? base
+    }
+
+    private static func defaultInk(for appearance: NSAppearance) -> NSColor {
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark ? .white : .black
+    }
+
+    /// A user color that is achromatic (black/white/gray) adapts to the menu bar appearance
+    /// (white on dark, black on light). Chromatic colors are drawn exactly as chosen.
     static func colorForBackground(_ color: NSColor, effectiveAppearance: NSAppearance) -> NSColor {
-        guard let rgb = color.usingColorSpace(.sRGB) else { return color }
+        guard let rgb = color.usingColorSpace(.sRGB) else { return defaultInk(for: effectiveAppearance) }
         func clamp(_ value: CGFloat) -> CGFloat { value.isFinite ? min(max(value, 0), 1) : 0 }
         let red = clamp(rgb.redComponent)
         let green = clamp(rgb.greenComponent)
@@ -42,38 +49,13 @@ enum StatusIcon {
         let maxC = max(red, green, blue)
         let minC = min(red, green, blue)
         let saturation = maxC == 0 ? 0 : (maxC - minC) / maxC
-        guard saturation < 0.1 else { return rgb } // a real color: draw it exactly
-        let names: [NSAppearance.Name] = [.darkAqua, .aqua]
-        let isDark = effectiveAppearance.bestMatch(from: names) == .darkAqua
-        return isDark ? .white : .black
+        guard saturation < 0.1 else { return rgb }
+        return defaultInk(for: effectiveAppearance)
     }
 
-    /// The adaptive layer: everything here is black, only its alpha shapes the mask.
-    static func image(for s: Snapshot, flash: DeviceFlash? = nil, reservedWidth: CGFloat = 0,
-                      launch: LaunchAnimation? = nil, cpu: Double = 0, memory: Double = 0) -> NSImage {
-        let size = NSSize(width: displaySize + reservedWidth, height: displaySize)
-        let image = NSImage(size: size, flipped: false) { _ in
-            NSGraphicsContext.current?.cgContext.scaleBy(x: displaySize / side, y: displaySize / side)
-            let ink: NSColor = .black
-            drawBattery(s.battery, ink: ink, launch: launch)
-            drawPower(s.battery, ink: ink, amount: launch?.power ?? 1)
-            if let flash, let context = NSGraphicsContext.current?.cgContext {
-                context.saveGState()
-                context.setAlpha(1 - flash.amount) // Wi-Fi fades out as the device appears
-                context.beginTransparencyLayer(auxiliaryInfo: nil)
-                drawNetwork(s.network, ink: ink, launch: launch)
-                context.endTransparencyLayer()
-                context.restoreGState()
-            } else {
-                drawNetwork(s.network, ink: ink, launch: launch)
-            }
-            drawVolume(s.isMuted ? 0 : s.volume ?? 0, isMuted: s.isMuted,
-                       ink: ink, launch: launch, fillOnly: false)
-            drawBars(cpu: cpu, memory: memory, ink: ink)
-            return true
-        }
-        image.isTemplate = true
-        return image
+    private static func snapToPixel(_ value: CGFloat, in view: NSView) -> CGFloat {
+        let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        return (value * scale).rounded() / scale
     }
 
     private enum BarKind {
@@ -89,63 +71,117 @@ enum StatusIcon {
         let height: CGFloat
     }
 
-    /// The bars sit just past the ring (grid x 20) with a 4pt leading, 4 x 17 units each.
-    private static var barGeometries: [BarGeometry] {
+    /// Single-layer renderer: draws the entire icon + bars once in crisp vector coordinates.
+    static func draw(snapshot: Snapshot, tint: NSColor?, volumeTint: NSColor?,
+                     flash: DeviceFlash?, launch: LaunchAnimation?,
+                     cpu: Double = 0, memory: Double = 0,
+                     cpuColor: NSColor? = nil, memoryColor: NSColor? = nil,
+                     in view: NSView) {
+        guard !view.bounds.isEmpty, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let appearance = view.effectiveAppearance
+        let baseInk = defaultInk(for: appearance)
+        func resolve(_ color: NSColor?) -> NSColor? {
+            color.map { colorForBackground($0, effectiveAppearance: appearance) }
+        }
+
+        let iconSize = displaySize
+        let reservedWidth = ActivityMeter.width(for: iconSize)
+        let totalWidth = iconSize + reservedWidth
+        let originX = snapToPixel((view.bounds.width - totalWidth) / 2, in: view)
+        let originY = snapToPixel((view.bounds.height - iconSize) / 2, in: view)
+
+        // 1. Circular icon (battery ring, power badge, network/flash, volume) in 20 x 20 grid.
+        ctx.saveGState()
+        ctx.translateBy(x: originX, y: originY)
+        ctx.scaleBy(x: iconSize / side, y: iconSize / side)
+
+        // Isolate the battery ring + top gap cut in a transparency layer so `.clear` only cuts the ring.
+        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        drawBattery(snapshot.battery, trackInk: baseInk, fillInk: resolve(tint) ?? baseInk, launch: launch)
+        if let battery = snapshot.battery, (launch?.power ?? 1) > 0 {
+            cutTopGap(halfGap(powerGapWidth(battery), amount: launch?.power ?? 1))
+        }
+        ctx.endTransparencyLayer()
+
+        drawPower(snapshot.battery, ink: baseInk, amount: launch?.power ?? 1)
+
+        if let flash {
+            ctx.saveGState()
+            ctx.setAlpha(1 - flash.amount)
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+            drawNetwork(snapshot.network, ink: baseInk, launch: launch)
+            ctx.endTransparencyLayer()
+            ctx.restoreGState()
+        } else {
+            drawNetwork(snapshot.network, ink: baseInk, launch: launch)
+        }
+
+        drawVolume(snapshot.isMuted ? 0 : snapshot.volume ?? 0, isMuted: snapshot.isMuted,
+                   trackInk: baseInk, activeInk: resolve(volumeTint) ?? baseInk, launch: launch)
+
+        if let flash {
+            drawDevice(flash)
+        }
+        ctx.restoreGState()
+
+        // 2. CPU / memory bars drawn in 1:1 pixel-aligned point space, scaled cleanly with iconSize.
+        drawBars(cpu: cpu, memory: memory,
+                 defaultInk: baseInk,
+                 cpuColor: resolve(cpuColor),
+                 memoryColor: resolve(memoryColor),
+                 originX: originX,
+                 iconSize: iconSize,
+                 in: view)
+    }
+
+    private static func barGeometries(originX: CGFloat, iconSize: CGFloat, in view: NSView) -> [BarGeometry] {
         let s = AppSettings.shared
-        let scale = side / displaySize // the 20 x 20 grid is scaled up to displaySize points
-        let barWidth: CGFloat = 4 * scale
-        let barHeight: CGFloat = 17 * scale
-        let gap: CGFloat = 2.5 * scale
-        let bottom = (side - barHeight) / 2 // fill grows up from the track's bottom edge
-        var x = side + 4 * scale
+        let m = ActivityMeter.Metrics(iconSize: iconSize)
+        let barHeight = min(m.barHeight, max(8, floor(view.bounds.height - 2)))
+        let bottom = snapToPixel((view.bounds.height - barHeight) / 2, in: view)
+        var x = originX + iconSize + m.leading
         var result: [BarGeometry] = []
         if s.showCPU {
-            result.append(BarGeometry(kind: .cpu, x: x, bottom: bottom, width: barWidth, height: barHeight))
-            x += barWidth + gap
+            result.append(BarGeometry(kind: .cpu, x: x, bottom: bottom, width: m.barWidth, height: barHeight))
+            x += m.barWidth + m.gap
         }
         if s.showMemory {
-            result.append(BarGeometry(kind: .memory, x: x, bottom: bottom, width: barWidth, height: barHeight))
+            result.append(BarGeometry(kind: .memory, x: x, bottom: bottom, width: m.barWidth, height: barHeight))
         }
         return result
     }
 
-    /// The CPU and memory bars to the right of the ring, drawn with alpha so they read as a
-    /// filled bar over a lighter track, like the rest of the adaptive icon.
-    private static func drawBars(cpu: Double, memory: Double, ink: NSColor) {
-        for g in barGeometries {
+    private static func drawBars(cpu: Double, memory: Double, defaultInk: NSColor,
+                                 cpuColor: NSColor?, memoryColor: NSColor?,
+                                 originX: CGFloat, iconSize: CGFloat, in view: NSView) {
+        for g in barGeometries(originX: originX, iconSize: iconSize, in: view) {
             let level: Double
-            switch g.kind {
-            case .cpu: level = cpu
-            case .memory: level = memory
-            }
-            let h = max(2 * g.width, g.height * CGFloat(min(max(level, 0), 1)))
-            ink.withAlphaComponent(0.28).setFill()
-            NSBezierPath(roundedRect: NSRect(x: g.x, y: g.bottom, width: g.width, height: g.height),
-                         xRadius: 2 * g.width / 4, yRadius: 2 * g.width / 4).fill()
-            ink.setFill()
-            NSBezierPath(roundedRect: NSRect(x: g.x, y: g.bottom, width: g.width, height: h),
-                         xRadius: 2 * g.width / 4, yRadius: 2 * g.width / 4).fill()
-        }
-    }
-
-    /// Redraws the bar fills in their custom colors on the overlay, covering the adaptive fill.
-    private static func drawBarColors(cpu: Double, memory: Double, cpuColor: NSColor?, memoryColor: NSColor?) {
-        for g in barGeometries {
-            let color: NSColor?
-            let level: Double
+            let fillInk: NSColor
             switch g.kind {
             case .cpu:
-                color = cpuColor
                 level = cpu
+                fillInk = cpuColor ?? defaultInk
             case .memory:
-                color = memoryColor
                 level = memory
+                fillInk = memoryColor ?? defaultInk
             }
-            guard let color else { continue }
-            let h = max(2 * g.width, g.height * CGFloat(min(max(level, 0), 1)))
-            color.setFill()
-            NSBezierPath(roundedRect: NSRect(x: g.x, y: g.bottom, width: g.width, height: h),
-                         xRadius: 2 * g.width / 4, yRadius: 2 * g.width / 4).fill()
+            let clamped = level.isFinite ? min(max(level, 0), 1) : 0
+            let trackRect = view.backingAlignedRect(
+                NSRect(x: g.x, y: g.bottom, width: g.width, height: g.height),
+                options: .alignAllEdgesNearest
+            )
+            let radius = trackRect.width / 2
+            let rawFillHeight = min(trackRect.height, max(trackRect.width, trackRect.height * CGFloat(clamped)))
+            let fillHeight = min(trackRect.height, snapToPixel(rawFillHeight, in: view))
+            if fillHeight < trackRect.height {
+                defaultInk.withAlphaComponent(dim).setFill()
+                NSBezierPath(roundedRect: trackRect, xRadius: radius, yRadius: radius).fill()
+            }
+
+            let fillRect = NSRect(x: trackRect.minX, y: trackRect.minY,
+                                  width: trackRect.width, height: fillHeight)
+            fillInk.setFill()
+            NSBezierPath(roundedRect: fillRect, xRadius: radius, yRadius: radius).fill()
         }
     }
 
@@ -161,9 +197,13 @@ enum StatusIcon {
         path.stroke()
     }
 
-    private static func drawBattery(_ battery: Battery?, ink: NSColor, launch: LaunchAnimation?) {
-        ring(launch?.track ?? 1, ink.withAlphaComponent(dim))
-        ring(CGFloat(battery?.level ?? 1) * (launch?.level ?? 1), ink) // no battery: a full ring
+    private static func drawBattery(_ battery: Battery?, trackInk: NSColor, fillInk: NSColor, launch: LaunchAnimation?) {
+        let trackFraction = launch?.track ?? 1
+        let levelFraction = CGFloat(battery?.level ?? 1) * (launch?.level ?? 1)
+        if levelFraction < trackFraction - 0.001 {
+            ring(trackFraction, trackInk.withAlphaComponent(dim))
+        }
+        ring(levelFraction, fillInk) // no battery: a full ring
     }
 
     /// The bolt/plug (on power) or the percentage number (on battery) that opens the top gap.
@@ -179,30 +219,28 @@ enum StatusIcon {
         min(amount, 1) * asin(min((width / 2 + 1) / radius, 1)) * 180 / .pi
     }
 
-    /// Clears the top of the ring so the bolt/plug/percentage can sit there.
+    /// Clears the top of the ring inside the battery transparency layer.
     private static func cutTopGap(_ halfGap: CGFloat) {
         NSGraphicsContext.current?.saveGraphicsState()
         NSGraphicsContext.current?.compositingOperation = .clear
         let gap = NSBezierPath()
         gap.appendArc(withCenter: center, radius: radius, startAngle: 90 - halfGap, endAngle: 90 + halfGap)
         gap.lineWidth = 3
+        NSColor.black.setStroke()
         gap.stroke()
         NSGraphicsContext.current?.restoreGraphicsState()
     }
 
-    /// Cuts a gap in the top of the ring: bolt = charging, plug = on power but not charging,
-    /// percentage = running on battery.
+    /// Draws the bolt (charging), plug (plugged in), or percentage (on battery) inside the top gap.
     private static func drawPower(_ battery: Battery?, ink: NSColor, amount: CGFloat) {
         guard let battery, amount > 0 else { return }
         let onPower = battery.isCharging || battery.isPluggedIn
         let width = powerGapWidth(battery)
-        cutTopGap(halfGap(width, amount: amount))
 
         NSGraphicsContext.current?.saveGraphicsState()
         defer { NSGraphicsContext.current?.restoreGraphicsState() }
         grow(around: NSPoint(x: center.x, y: 17), by: amount)
         guard onPower else {
-            // Center the digits on the ring's stroke, kept inside the image.
             let percent = Int((battery.level * 100).rounded())
             let font = numberFont(size: percent >= 100 ? 6.2 : 7.2)
             let number = NSAttributedString(string: "\(percent)", attributes: [
@@ -221,7 +259,6 @@ enum StatusIcon {
             bolt.close()
             bolt.fill()
         } else {
-            // Upright plug: two prongs, a body and a short cord.
             NSBezierPath(rect: NSRect(x: 8.5, y: 18, width: 0.9, height: 2)).fill()
             NSBezierPath(rect: NSRect(x: 10.6, y: 18, width: 0.9, height: 2)).fill()
             NSBezierPath(roundedRect: NSRect(x: 7.7, y: 15.4, width: 4.6, height: 2.9), xRadius: 1.1, yRadius: 1.1).fill()
@@ -252,7 +289,7 @@ enum StatusIcon {
         }
         let apex = NSPoint(x: 10, y: 6.7)
         func color(_ bar: Int) -> NSColor {
-            guard let bars else { return ink } // associated, RSSI temporarily unavailable
+            guard let bars else { return ink }
             return bars >= bar ? ink : ink.withAlphaComponent(dim)
         }
 
@@ -262,7 +299,6 @@ enum StatusIcon {
         for (bar, r) in [(2, CGFloat(3.3)), (3, CGFloat(6.0))] {
             let amount = launch?.wifi(bar) ?? 1
             guard amount > 0 else { continue }
-            // Each arc pushes outward from the dot.
             let arc = NSBezierPath()
             arc.appendArc(withCenter: apex, radius: r * (0.5 + 0.5 * amount),
                           startAngle: 90 - 45 * min(amount, 1), endAngle: 90 + 45 * min(amount, 1))
@@ -298,7 +334,6 @@ enum StatusIcon {
                     from: .zero, operation: .sourceOver, fraction: 1)
     }
 
-    /// The original project's wired-port primitive: two chevrons around three dots.
     private static func drawEthernet(ink: NSColor) {
         let chevrons: [[NSPoint]] = [
             [NSPoint(x: 7.8001, y: 11.0595), NSPoint(x: 5.7406, y: 9.0), NSPoint(x: 7.8001, y: 6.9405)],
@@ -347,47 +382,50 @@ enum StatusIcon {
         return 4
     }
 
-    private static func drawVolume(_ level: Double, isMuted: Bool, ink: NSColor,
-                                   launch: LaunchAnimation?, fillOnly: Bool) {
+    private static func drawVolume(_ level: Double, isMuted: Bool,
+                                   trackInk: NSColor, activeInk: NSColor,
+                                   launch: LaunchAnimation?) {
         switch AppSettings.shared.volumeDisplayStyle {
         case .dots:
-            drawVolumeDots(level: level, isMuted: isMuted, ink: ink, launch: launch, fillOnly: fillOnly)
+            drawVolumeDots(level: level, isMuted: isMuted, trackInk: trackInk, activeInk: activeInk, launch: launch)
         case .arc:
-            drawVolumeArc(level: level, isMuted: isMuted, ink: ink, launch: launch, fillOnly: fillOnly)
+            drawVolumeArc(level: level, isMuted: isMuted, trackInk: trackInk, activeInk: activeInk, launch: launch)
         }
     }
 
-    private static func drawVolumeDots(level: Double, isMuted: Bool, ink: NSColor,
-                                       launch: LaunchAnimation?, fillOnly: Bool) {
+    private static func drawVolumeDots(level: Double, isMuted: Bool,
+                                       trackInk: NSColor, activeInk: NSColor,
+                                       launch: LaunchAnimation?) {
         let activeCount = volumeSteps(level: level, isMuted: isMuted)
         for i in 0..<4 {
             let isActive = i < activeCount
-            if fillOnly && !isActive { continue }
             let angle = (237 + CGFloat(i) * 22) * .pi / 180
             let p = NSPoint(x: center.x + radius * cos(angle), y: center.y + radius * sin(angle))
-            let paint = isActive ? ink : ink.withAlphaComponent(dim)
+            let paint = isActive ? activeInk : trackInk.withAlphaComponent(dim)
             paint.setFill()
             let r = 1.1 * (launch?.volume(i) ?? 1)
             NSBezierPath(ovalIn: NSRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r)).fill()
         }
     }
 
-    private static func drawVolumeArc(level: Double, isMuted: Bool, ink: NSColor,
-                                      launch: LaunchAnimation?, fillOnly: Bool) {
+    private static func drawVolumeArc(level: Double, isMuted: Bool,
+                                      trackInk: NSColor, activeInk: NSColor,
+                                      launch: LaunchAnimation?) {
         let launchAmount = min(max(launch?.volume(0) ?? 1, 0), 1)
-        if !fillOnly {
+        let clamped = level.isFinite ? min(max(level, 0), 1) : 0
+        let progress = isMuted ? 0 : clamped
+
+        if progress * Double(launchAmount) < 0.999 && launchAmount > 0 {
             let track = NSBezierPath()
             track.appendArc(withCenter: center, radius: radius,
                             startAngle: volumeArcStartAngle, endAngle: volumeArcEndAngle,
                             clockwise: false)
             track.lineWidth = volumeArcLineWidth
             track.lineCapStyle = .round
-            ink.withAlphaComponent(dim * launchAmount).setStroke()
+            trackInk.withAlphaComponent(dim * launchAmount).setStroke()
             track.stroke()
         }
 
-        let clamped = level.isFinite ? min(max(level, 0), 1) : 0
-        let progress = isMuted ? 0 : clamped
         guard progress > 0, launchAmount > 0 else { return }
         let sweep = volumeArcEndAngle - volumeArcStartAngle
         let fill = NSBezierPath()
@@ -397,7 +435,7 @@ enum StatusIcon {
                        clockwise: false)
         fill.lineWidth = volumeArcLineWidth
         fill.lineCapStyle = .round
-        ink.setStroke()
+        activeInk.setStroke()
         fill.stroke()
     }
 
@@ -407,46 +445,10 @@ enum StatusIcon {
         context.scaleBy(x: scale, y: scale)
     }
 
-    /// The colored layer: drawn by `IconColorOverlayView` on top of the template image, in the
-    /// same 20 x 20 grid so it lines up exactly.
-    static func drawColorOverlay(snapshot: Snapshot, tint: NSColor?, volumeTint: NSColor?,
-                                 flash: DeviceFlash?, launch: LaunchAnimation?,
-                                 cpu: Double = 0, memory: Double = 0,
-                                 cpuColor: NSColor? = nil, memoryColor: NSColor? = nil,
-                                 in view: NSView) {
-        guard tint != nil || volumeTint != nil || flash != nil || cpuColor != nil || memoryColor != nil else { return }
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        // The menu bar's appearance follows the actual background, so achromatic user colors
-        // are recolored against it (white on dark, black on light), like the template layer.
-        let appearance = view.effectiveAppearance
-        func background(_ color: NSColor) -> NSColor { colorForBackground(color, effectiveAppearance: appearance) }
-        let reservedWidth = ActivityMeter.width()
-        ctx.saveGState()
-        ctx.translateBy(x: (view.bounds.width - (displaySize + reservedWidth)) / 2,
-                        y: (view.bounds.height - displaySize) / 2)
-        ctx.scaleBy(x: displaySize / side, y: displaySize / side)
-        defer { ctx.restoreGState() }
-        if let tint {
-            ring(CGFloat(snapshot.battery?.level ?? 1) * (launch?.level ?? 1), background(tint))
-            if let battery = snapshot.battery {
-                // Keep the top gap so the template's bolt/plug/percentage shows through.
-                cutTopGap(halfGap(powerGapWidth(battery), amount: launch?.power ?? 1))
-            }
-        }
-        if let volumeTint {
-            drawVolume(snapshot.isMuted ? 0 : snapshot.volume ?? 0, isMuted: snapshot.isMuted,
-                       ink: background(volumeTint), launch: launch, fillOnly: true)
-        }
-        drawBarColors(cpu: cpu, memory: memory,
-                      cpuColor: cpuColor.map(background), memoryColor: memoryColor.map(background))
-        if let flash {
-            drawDevice(flash)
-        }
-    }
 }
 
-/// Sits over the status button and draws the colored icon parts; clicks pass through to the button.
-final class IconColorOverlayView: NSView {
+/// Draws the entire menu bar icon in a single pixel-aligned pass; clicks pass through to the button.
+final class StatusIconView: NSView {
     private var snapshot = Snapshot()
     private var tint: NSColor?
     private var volumeTint: NSColor?
@@ -456,6 +458,8 @@ final class IconColorOverlayView: NSView {
     private var memory = 0.0
     private var cpuColor: NSColor?
     private var memoryColor: NSColor?
+
+    override var isOpaque: Bool { false }
 
     func update(snapshot: Snapshot, tint: NSColor?, volumeTint: NSColor?,
                 flash: DeviceFlash?, launch: LaunchAnimation?,
@@ -474,10 +478,10 @@ final class IconColorOverlayView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        StatusIcon.drawColorOverlay(snapshot: snapshot, tint: tint, volumeTint: volumeTint,
-                                    flash: flash, launch: launch,
-                                    cpu: cpu, memory: memory, cpuColor: cpuColor, memoryColor: memoryColor,
-                                    in: self)
+        StatusIcon.draw(snapshot: snapshot, tint: tint, volumeTint: volumeTint,
+                        flash: flash, launch: launch,
+                        cpu: cpu, memory: memory, cpuColor: cpuColor, memoryColor: memoryColor,
+                        in: self)
     }
 
     override func viewDidChangeEffectiveAppearance() {

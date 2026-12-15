@@ -15,6 +15,14 @@ enum VolumeDisplayStyle: String, CaseIterable, Identifiable {
 final class AppSettings: ObservableObject {
     static let shared = AppSettings()
 
+    static let iconSizeRange: ClosedRange<Double> = 16...36
+    static let defaultIconSize: Double = 24
+
+    static func clampedIconSize(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultIconSize }
+        return min(iconSizeRange.upperBound, max(iconSizeRange.lowerBound, value.rounded()))
+    }
+
     /// The ring is yellow while charging and green while plugged in but not charging, unless the user picks a color.
     static let defaultChargingColor = Color(red: 255 / 255, green: 149 / 255, blue: 0 / 255)
     static let defaultPluggedInColor = Color(red: 0 / 255, green: 249 / 255, blue: 0 / 255)
@@ -46,6 +54,17 @@ final class AppSettings: ObservableObject {
     }
     @Published var showHeavyApps: Bool {
         didSet { defaults.set(showHeavyApps, forKey: Keys.showHeavyApps) }
+    }
+    /// Icon size in the menu bar, in points.
+    @Published var iconSize: Double {
+        didSet {
+            let clamped = Self.clampedIconSize(iconSize)
+            if clamped != iconSize {
+                iconSize = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.iconSize)
+        }
     }
     /// How the bottom volume indicator is drawn: four discrete dots or a continuous arc.
     @Published var volumeDisplayStyle: VolumeDisplayStyle {
@@ -93,6 +112,7 @@ final class AppSettings: ObservableObject {
         static let showMemory = "settings.showMemory"
         static let showPowerSource = "settings.showPowerSource"
         static let showHeavyApps = "settings.showHeavyApps"
+        static let iconSize = "settings.iconSize"
         static let volumeDisplayStyle = "settings.volumeDisplayStyle"
         static let batteryColor = "settings.batteryColor"
         static let batteryChargingColor = "settings.batteryChargingColor"
@@ -113,6 +133,11 @@ final class AppSettings: ObservableObject {
         showMemory = d.object(forKey: Keys.showMemory) as? Bool ?? true
         showPowerSource = d.object(forKey: Keys.showPowerSource) as? Bool ?? true
         showHeavyApps = d.object(forKey: Keys.showHeavyApps) as? Bool ?? true
+        if let savedSize = d.object(forKey: Keys.iconSize) as? NSNumber {
+            iconSize = Self.clampedIconSize(savedSize.doubleValue)
+        } else {
+            iconSize = Self.defaultIconSize
+        }
         volumeDisplayStyle = d.string(forKey: Keys.volumeDisplayStyle)
             .flatMap(VolumeDisplayStyle.init(rawValue:)) ?? .dots
         batteryColor = Self.color(from: d.string(forKey: Keys.batteryColor))
