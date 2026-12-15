@@ -19,6 +19,7 @@ final class EnergyMonitor {
         let cpuTimestamp: UInt64
         /// mach_continuous_time() ticks: used only for the ten-minute window and cutoff.
         let windowTimestamp: UInt64
+        let owner: pid_t
         let user: UInt64
         let sys: UInt64
     }
@@ -26,7 +27,7 @@ final class EnergyMonitor {
     private struct CollectedSample {
         let cpuTimestamp: UInt64
         let windowTimestamp: UInt64
-        let ticks: [pid_t: (user: UInt64, sys: UInt64)]
+        let ticks: [pid_t: (owner: pid_t, user: UInt64, sys: UInt64)]
     }
 
     private static let windowSeconds: Double = 600
@@ -35,6 +36,7 @@ final class EnergyMonitor {
     private static let warmupDelay: TimeInterval = 1
     private static let threshold = 0.20
     private static let taskInfoSize = Int32(MemoryLayout<proc_taskinfo>.size)
+    private static let bsdInfoSize = Int32(MemoryLayout<proc_bsdinfo>.size)
 
     /// Per-process ticks recorded by the background timer; old samples fall out of the window.
     private var history: [pid_t: [Sample]] = [:]
@@ -88,20 +90,34 @@ final class EnergyMonitor {
         let minObservation = Self.clockTicks(for: Self.minimumObservationSeconds)
         let coreCount = Double(max(ProcessInfo.processInfo.activeProcessorCount, 1))
 
-        var candidates: [(pid: pid_t, name: String, load: Double)] = []
-        for (pid, allSamples) in history {
+        // Aggregate per-process deltas by the owning GUI application. Keeping the
+        // history per child PID avoids treating a helper exiting as a counter reset.
+        // Each process contributes its own average core usage over its observed span,
+        // so a short-lived helper cannot dilute or inflate the owning app's window.
+        var byOwner: [pid_t: (coreLoad: Double, maxObservation: UInt64)] = [:]
+        for (_, allSamples) in history {
             let samples = allSamples.filter { $0.windowTimestamp >= cutoff }
             guard samples.count >= 2,
                   let first = samples.first,
                   let last = samples.last,
                   last.cpuTimestamp > first.cpuTimestamp else { continue }
-            let dtCPU = last.cpuTimestamp - first.cpuTimestamp
-            guard dtCPU >= minObservation else { continue }
             guard last.user >= first.user, last.sys >= first.sys else { continue }
             let dUser = last.user - first.user
             let dSys = last.sys - first.sys
             guard dUser > 0 || dSys > 0 else { continue }
-            let load = (Double(dUser) + Double(dSys)) / Double(dtCPU) / coreCount
+            let owner = last.owner
+            let observation = last.cpuTimestamp - first.cpuTimestamp
+            let processLoad = Double(dUser + dSys) / Double(observation)
+            var aggregate = byOwner[owner] ?? (0, 0)
+            aggregate.coreLoad += processLoad
+            aggregate.maxObservation = max(aggregate.maxObservation, observation)
+            byOwner[owner] = aggregate
+        }
+
+        var candidates: [(pid: pid_t, name: String, load: Double)] = []
+        for (pid, aggregate) in byOwner {
+            guard aggregate.maxObservation >= minObservation else { continue }
+            let load = aggregate.coreLoad / coreCount
             guard load >= Self.threshold else { continue }
             guard let name = appName(for: pid) else { continue }
             candidates.append((pid, name, load))
@@ -120,42 +136,88 @@ final class EnergyMonitor {
         let sampleID = latestSampleID
 
         // AppKit's runningApplications is documented as thread-safe and atomically returned.
-        let candidatePIDs = NSWorkspace.shared.runningApplications.compactMap { app -> pid_t? in
+        let regularApps: [(pid: pid_t, bundlePrefix: String)] = NSWorkspace.shared.runningApplications.compactMap { app in
             guard !app.isTerminated, app.activationPolicy == .regular,
-                  let name = app.localizedName, !name.isEmpty else { return nil }
-            return app.processIdentifier
+                  let name = app.localizedName, !name.isEmpty,
+                  let bundlePath = app.bundleURL?.path else { return nil }
+            return (app.processIdentifier, bundlePath + "/")
         }
 
         sampleQueue.async { [weak self] in
-            let sample = Self.collectProcessTicks(pids: candidatePIDs)
+            let sample = Self.collectProcessTicks(regularApps: regularApps)
             DispatchQueue.main.async {
                 guard let self, self.isRunning, sampleID > self.appliedSampleID else { return }
                 self.isCollecting = false
                 self.appliedSampleID = sampleID
                 self.mergeSample(cpuNow: sample.cpuTimestamp,
                                  windowNow: sample.windowTimestamp,
-                                 current: sample.ticks,
-                                 authoritativePIDs: Set(candidatePIDs))
+                                 current: sample.ticks)
             }
         }
     }
 
-    private static func collectProcessTicks(pids: [pid_t]) -> CollectedSample {
+    private static func collectProcessTicks(
+        regularApps: [(pid: pid_t, bundlePrefix: String)]
+    ) -> CollectedSample {
         let cpuNow = mach_absolute_time()
         let windowNow = mach_continuous_time()
-        var current: [pid_t: (user: UInt64, sys: UInt64)] = [:]
-        for pid in Set(pids) where pid > 0 {
+        let regularSet = Set(regularApps.map(\.pid))
+
+        // The return value of proc_listallpids is a PID count, not a byte count.
+        // Iterate nonzero entries instead of relying on that return-value convention.
+        let count = proc_listallpids(nil, 0)
+        guard count > 0 else {
+            return CollectedSample(cpuTimestamp: cpuNow, windowTimestamp: windowNow, ticks: [:])
+        }
+        var allPIDs = [pid_t](repeating: 0, count: Int(count) * 2)
+        let returned = proc_listallpids(&allPIDs, Int32(allPIDs.count * MemoryLayout<pid_t>.size))
+        guard returned > 0 else {
+            return CollectedSample(cpuTimestamp: cpuNow, windowTimestamp: windowNow, ticks: [:])
+        }
+        let pids = allPIDs.filter { $0 > 0 }
+
+        var ppidOf: [pid_t: pid_t] = [:]
+        for pid in pids {
+            var bsd = proc_bsdinfo()
+            if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdInfoSize) == bsdInfoSize {
+                ppidOf[pid] = pid_t(bsd.pbi_ppid)
+            }
+        }
+
+        func owner(for pid: pid_t) -> pid_t? {
+            var current = pid
+            var hops = 0
+            while current > 1 && hops < 16 {
+                if regularSet.contains(current) { return current }
+                guard let parent = ppidOf[current], parent != current else { break }
+                current = parent
+                hops += 1
+            }
+            // Safari/WebKit and other launchd-hosted helpers are not descendants
+            // of the GUI app, but their executable still lives inside its bundle.
+            var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+            if proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count)) > 0 {
+                let path = String(cString: pathBuffer)
+                if let match = regularApps.first(where: { path.hasPrefix($0.bundlePrefix) }) {
+                    return match.pid
+                }
+            }
+            return nil
+        }
+
+        var current: [pid_t: (owner: pid_t, user: UInt64, sys: UInt64)] = [:]
+        for pid in pids {
+            guard let ownerPID = owner(for: pid) else { continue }
             var info = proc_taskinfo()
-            let r = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, Self.taskInfoSize)
-            guard r == Self.taskInfoSize else { continue }
-            current[pid] = (info.pti_total_user, info.pti_total_system)
+            let r = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, taskInfoSize)
+            guard r == taskInfoSize else { continue }
+            current[pid] = (ownerPID, info.pti_total_user, info.pti_total_system)
         }
         return CollectedSample(cpuTimestamp: cpuNow, windowTimestamp: windowNow, ticks: current)
     }
 
     private func mergeSample(cpuNow: UInt64, windowNow: UInt64,
-                             current: [pid_t: (user: UInt64, sys: UInt64)],
-                             authoritativePIDs: Set<pid_t>) {
+                             current: [pid_t: (owner: pid_t, user: UInt64, sys: UInt64)]) {
         let cutoff = Self.cutoff(windowNow: windowNow)
         for (pid, ticks) in current {
             var samples = history[pid] ?? []
@@ -164,10 +226,11 @@ final class EnergyMonitor {
                 samples.removeAll(keepingCapacity: true) // PID reused or counters reset
             }
             samples.append(Sample(cpuTimestamp: cpuNow, windowTimestamp: windowNow,
-                                  user: ticks.user, sys: ticks.sys))
+                                  owner: ticks.owner, user: ticks.user, sys: ticks.sys))
             history[pid] = samples.isEmpty ? nil : samples
         }
-        let exited = history.keys.filter { !authoritativePIDs.contains($0) }
+        let currentPIDs = Set(current.keys)
+        let exited = history.keys.filter { !currentPIDs.contains($0) }
         for pid in exited { history[pid] = nil }
     }
 
@@ -198,9 +261,13 @@ final class EnergyMonitor {
 
 extension Battery {
     /// Opens the system Battery settings pane.
-    static func openBatterySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension") {
-            NSWorkspace.shared.open(url)
+    static func openBatterySettings(hasBattery: Bool = true) {
+        let primary = hasBattery
+            ? "x-apple.systempreferences:com.apple.Battery-Settings.extension"
+            : "x-apple.systempreferences:com.apple.EnergySaver-Settings.extension"
+        if let url = URL(string: primary), NSWorkspace.shared.open(url) { return }
+        if let fallback = URL(string: "x-apple.systempreferences:") {
+            NSWorkspace.shared.open(fallback)
         }
     }
 }

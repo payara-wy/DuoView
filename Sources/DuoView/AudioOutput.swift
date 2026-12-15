@@ -22,24 +22,39 @@ struct AudioOutput: Identifiable, Equatable {
         return "headphones"
     }
 
-    /// Every device macOS accepts as the default output.
-    static func all() -> [AudioOutput] {
+    /// Every device macOS accepts as the default output. Returns nil when CoreAudio
+    /// could not be queried, distinguishing that from a valid empty device list.
+    static func all() -> [AudioOutput]? {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var devices = audioAddress(kAudioHardwarePropertyDevices)
-        var size = UInt32(0)
         let idSize = UInt32(MemoryLayout<AudioObjectID>.size)
-        guard AudioObjectGetPropertyDataSize(system, &devices, 0, nil, &size) == noErr,
-              size >= idSize, size % idSize == 0 else { return [] }
-        var ids = [AudioObjectID](repeating: 0, count: Int(size) / Int(idSize))
-        let result = ids.withUnsafeMutableBufferPointer { buffer in
-            AudioObjectGetPropertyData(system, &devices, 0, nil, &size, buffer.baseAddress!)
+
+        for _ in 0..<3 {
+            var size = UInt32(0)
+            guard AudioObjectGetPropertyDataSize(system, &devices, 0, nil, &size) == noErr,
+                  size % idSize == 0 else { return nil }
+            guard size >= idSize else { return [] }
+            let capacity = size
+            var ids = [AudioObjectID](repeating: 0, count: Int(capacity / idSize))
+            let result = ids.withUnsafeMutableBufferPointer { buffer in
+                AudioObjectGetPropertyData(system, &devices, 0, nil, &size, buffer.baseAddress!)
+            }
+            guard result == noErr, size % idSize == 0 else { return nil }
+
+            var checkSize = UInt32(0)
+            if size == capacity,
+               AudioObjectGetPropertyDataSize(system, &devices, 0, nil, &checkSize) == noErr,
+               checkSize > capacity {
+                continue
+            }
+
+            return ids.prefix(Int(size / idSize)).compactMap { id in
+                guard number(id, kAudioDevicePropertyDeviceCanBeDefaultDevice, kAudioObjectPropertyScopeOutput) == 1,
+                      number(id, kAudioDevicePropertyIsHidden) != 1 else { return nil }
+                return AudioOutput(id: id)
+            }
         }
-        guard result == noErr, size % idSize == 0 else { return [] }
-        return ids.prefix(Int(size) / Int(idSize)).compactMap { id in
-            guard number(id, kAudioDevicePropertyDeviceCanBeDefaultDevice, kAudioObjectPropertyScopeOutput) == 1,
-                  number(id, kAudioDevicePropertyIsHidden) != 1 else { return nil }
-            return AudioOutput(id: id)
-        }
+        return nil
     }
 
     static func uid(of device: AudioObjectID) -> String? {

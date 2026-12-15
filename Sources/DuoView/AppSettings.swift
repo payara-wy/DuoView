@@ -41,7 +41,7 @@ final class AppSettings: ObservableObject {
         case \.batteryLowColor: return defaultLowColor
         case \.batteryCriticalColor: return defaultCriticalColor
         case \.bluetoothVolumeColor: return defaultBluetoothVolumeColor
-        default: return Color(nsColor: .labelColor)
+        default: return .black
         }
     }
 
@@ -165,14 +165,14 @@ final class AppSettings: ObservableObject {
         memoryColor = Self.color(from: d.string(forKey: Keys.memoryColor))
         // Sync with the real login item, in case the user changed it in System Settings.
         let loginStatus = SMAppService.mainApp.status
-        launchAtLogin = loginStatus == .enabled
+        launchAtLogin = Self.isRegistered(loginStatus)
         launchAtLoginError = Self.launchAtLoginMessage(for: loginStatus)
     }
 
     /// Re-reads the real login-item state after System Settings or app activation.
     func refreshLaunchAtLoginStatus() {
         let status = SMAppService.mainApp.status
-        let enabled = status == .enabled
+        let enabled = Self.isRegistered(status)
         let message = Self.launchAtLoginMessage(for: status)
         if launchAtLogin != enabled { launchAtLogin = enabled }
         if launchAtLoginError != message { launchAtLoginError = message }
@@ -190,14 +190,14 @@ final class AppSettings: ObservableObject {
                 try service.unregister()
             }
             let status = service.status
-            launchAtLogin = status == .enabled
+            launchAtLogin = Self.isRegistered(status)
             launchAtLoginError = Self.launchAtLoginMessage(for: status)
         } catch {
             let status = service.status
-            launchAtLogin = status == .enabled
+            launchAtLogin = Self.isRegistered(status)
             let nsError = error as NSError
             if nsError.domain == "SMAppServiceErrorDomain" && nsError.code == 1 {
-                launchAtLoginError = "当前应用签名无效，请在“系统设置 › 通用 › 登录项”中重新允许 Duo View。"
+                launchAtLoginError = "系统拒绝了开机自启动请求，请确认应用位于“应用程序”目录，并在“系统设置 › 通用 › 登录项”中允许 Duo View。"
             } else {
                 launchAtLoginError = "无法更新开机自启动：\(error.localizedDescription)"
             }
@@ -220,6 +220,15 @@ final class AppSettings: ObservableObject {
     /// Opens the system Login Items pane when the user needs to approve the service.
     static func openLoginItemsSettings() {
         SMAppService.openSystemSettingsLoginItems()
+    }
+
+    static func followsMenuBarByDefault(_ keyPath: WritableKeyPath<AppSettings, Color?>) -> Bool {
+        keyPath == \.batteryColor || keyPath == \.volumeColor
+            || keyPath == \.cpuColor || keyPath == \.memoryColor
+    }
+
+    private static func isRegistered(_ status: SMAppService.Status) -> Bool {
+        status == .enabled || status == .requiresApproval
     }
 
     /// A display value for accessibility summaries and the active color panel.

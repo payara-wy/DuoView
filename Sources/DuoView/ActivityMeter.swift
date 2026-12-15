@@ -12,13 +12,15 @@ final class ActivityMeter {
     static let leading: CGFloat = 4
 
     /// Space to leave free to the right of the round icon, honoring which bars are enabled.
-    static func width() -> CGFloat {
+    static func width(showCPU: Bool? = nil, showMemory: Bool? = nil) -> CGFloat {
         let s = AppSettings.shared
-        guard s.showCPU || s.showMemory else { return 0 }
+        let cpu = showCPU ?? s.showCPU
+        let memory = showMemory ?? s.showMemory
+        guard cpu || memory else { return 0 }
         var w = leading
-        if s.showCPU { w += barSize.width }
-        if s.showCPU && s.showMemory { w += gap }
-        if s.showMemory { w += barSize.width }
+        if cpu { w += barSize.width }
+        if cpu && memory { w += gap }
+        if memory { w += barSize.width }
         return w
     }
 
@@ -116,6 +118,10 @@ final class ActivityMeter {
             }
             return
         }
+        sampleQueue.async { [weak self] in
+            self?.sampleCPU = showCPU
+            self?.sampleMemory = showMemory
+        }
         if timer == nil {
             let timer = DispatchSource.makeTimerSource(queue: sampleQueue)
             timer.schedule(deadline: .now(), repeating: .milliseconds(500), leeway: .milliseconds(150))
@@ -123,17 +129,13 @@ final class ActivityMeter {
             timer.resume()
             self.timer = timer
         }
-        sampleQueue.async { [weak self] in
-            self?.sampleCPU = showCPU
-            self?.sampleMemory = showMemory
-        }
     }
 
     private func sampleOnQueue() {
         let cpuValue = sampleCPU ? cpuLoad.read() : nil
         let memoryValue = sampleMemory ? SystemMonitor.readMemory()?.fraction : nil
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isPaused else { return }
             let s = AppSettings.shared
             var changed = false
             if s.showCPU, let c = cpuValue, c != self.cpu,

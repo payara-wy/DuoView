@@ -28,6 +28,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let colorEditingState = ColorEditingState()
     private var colorPanelObserver: NSObjectProtocol?
     private var lastAccessibilitySummary: String?
+    private var isShowingAbout = false
+    private var lastShowCPU = AppSettings.shared.showCPU
+    private var lastShowMemory = AppSettings.shared.showMemory
+    private var lastShowHeavyApps = AppSettings.shared.showHeavyApps
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: StatusIcon.statusItemLength())
@@ -61,11 +65,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 guard let self else { return }
-                self.meter.settingsDidChange()
-                if AppSettings.shared.showHeavyApps {
-                    EnergyMonitor.shared.start()
-                } else {
-                    EnergyMonitor.shared.stop()
+                let settings = AppSettings.shared
+                if settings.showCPU != self.lastShowCPU || settings.showMemory != self.lastShowMemory {
+                    self.lastShowCPU = settings.showCPU
+                    self.lastShowMemory = settings.showMemory
+                    self.meter.settingsDidChange()
+                }
+                if settings.showHeavyApps != self.lastShowHeavyApps {
+                    self.lastShowHeavyApps = settings.showHeavyApps
+                    if settings.showHeavyApps {
+                        EnergyMonitor.shared.start()
+                    } else {
+                        EnergyMonitor.shared.stop()
+                    }
                 }
                 self.drawIcon(self.monitor.snapshot)
             }
@@ -146,16 +158,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func openAboutWindow() {
-        let alert = NSAlert()
-        alert.messageText = "Duo View"
-        alert.informativeText = "菜单栏电池、Wi-Fi 与音量图标，附 CPU / 内存活动条。\n\nGitHub：https://github.com/payara-wy"
-        alert.alertStyle = .informational
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isShowingAbout else { return }
+            self.isShowingAbout = true
+            defer { self.isShowingAbout = false }
+            let alert = NSAlert()
+            alert.messageText = "Duo View"
+            alert.informativeText = "菜单栏电池、Wi-Fi 与音量图标，附 CPU / 内存活动条。\n\nGitHub：https://github.com/payara-wy"
+            alert.alertStyle = .informational
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
     }
 
     private func openBatterySettings() {
-        Battery.openBatterySettings()
+        Battery.openBatterySettings(hasBattery: monitor.snapshot.battery != nil)
         statusItem.menu?.cancelTracking()
     }
 
@@ -164,7 +181,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func handleClick() {
         guard statusItem.button != nil else { return }
         let event = NSApp.currentEvent
-        let isRight = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        let isRight = event?.type == .rightMouseUp
+            || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true)
         let menu = isRight ? makeSettingsEntryMenu() : makeBatteryMenu()
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
@@ -269,7 +287,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func drawIcon(_ snapshot: Snapshot) {
         let s = AppSettings.shared
-        let length = StatusIcon.statusItemLength(reservedWidth: ActivityMeter.width())
+        let reservedWidth = ActivityMeter.width(showCPU: s.showCPU, showMemory: s.showMemory)
+        let length = StatusIcon.statusItemLength(reservedWidth: reservedWidth)
         if abs(statusItem.length - length) > 0.5 {
             statusItem.length = length
         }
@@ -282,6 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         flash: flash, launch: launch,
                         cpu: bars.cpu.level, memory: bars.memory.level,
                         cpuVisible: bars.cpu.isVisible, memoryVisible: bars.memory.isVisible,
+                        showCPU: s.showCPU, showMemory: s.showMemory,
                         cpuColor: s.cpuColor?.nsColor, memoryColor: s.memoryColor?.nsColor,
                         dimOpacity: CGFloat(s.dimOpacity),
                         volumeDisplayStyle: s.volumeDisplayStyle)

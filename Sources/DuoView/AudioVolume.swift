@@ -21,6 +21,7 @@ final class AudioVolume {
     private var observedDevice = AudioObjectID(kAudioObjectUnknown)
     private var registeredVolume = false
     private var registeredOwnedObjects = false
+    private var registeredPreferredStereo = false
     private var registeredMuteElements: Set<UInt32> = []
 
     private lazy var deviceListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
@@ -96,7 +97,11 @@ final class AudioVolume {
     }
 
     private static var ownedObjectsAddress: AudioObjectPropertyAddress {
-        audioAddress(kAudioObjectPropertyOwnedObjects, kAudioDevicePropertyScopeOutput)
+        audioAddress(kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal)
+    }
+
+    private static var preferredStereoAddress: AudioObjectPropertyAddress {
+        audioAddress(kAudioDevicePropertyPreferredChannelsForStereo, kAudioDevicePropertyScopeOutput)
     }
 
     private static func muteAddress(_ element: UInt32) -> AudioObjectPropertyAddress {
@@ -151,6 +156,7 @@ final class AudioVolume {
     private func removeDeviceListeners() {
         guard observedDevice != kAudioObjectUnknown else {
             registeredOwnedObjects = false
+            registeredPreferredStereo = false
             registeredVolume = false
             registeredMuteElements.removeAll()
             return
@@ -158,6 +164,10 @@ final class AudioVolume {
         if registeredOwnedObjects {
             var owned = Self.ownedObjectsAddress
             AudioObjectRemovePropertyListenerBlock(observedDevice, &owned, queue, deviceListener)
+        }
+        if registeredPreferredStereo {
+            var preferred = Self.preferredStereoAddress
+            AudioObjectRemovePropertyListenerBlock(observedDevice, &preferred, queue, deviceListener)
         }
         if registeredVolume {
             var volume = Self.volumeAddress
@@ -168,6 +178,7 @@ final class AudioVolume {
             AudioObjectRemovePropertyListenerBlock(observedDevice, &mutable, queue, levelListener)
         }
         registeredOwnedObjects = false
+        registeredPreferredStereo = false
         registeredVolume = false
         registeredMuteElements.removeAll()
     }
@@ -186,6 +197,18 @@ final class AudioVolume {
                AudioObjectAddPropertyListenerBlock(device, &owned, queue, deviceListener) == noErr {
                 registeredOwnedObjects = true
             }
+        }
+
+        let hasPreferredStereo = Self.hasProperty(device, Self.preferredStereoAddress)
+        if hasPreferredStereo && !registeredPreferredStereo {
+            var mutable = Self.preferredStereoAddress
+            if AudioObjectAddPropertyListenerBlock(device, &mutable, queue, deviceListener) == noErr {
+                registeredPreferredStereo = true
+            }
+        } else if !hasPreferredStereo && registeredPreferredStereo {
+            var mutable = Self.preferredStereoAddress
+            AudioObjectRemovePropertyListenerBlock(device, &mutable, queue, deviceListener)
+            registeredPreferredStereo = false
         }
 
         let hasVolume = Self.hasProperty(device, Self.volumeAddress)

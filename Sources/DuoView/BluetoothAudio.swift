@@ -12,18 +12,26 @@ final class BluetoothAudio {
     private let system = AudioObjectID(kAudioObjectSystemObject)
     private let queue = DispatchQueue(label: "DuoView.BluetoothAudio", qos: .utility)
     private var known: Set<String> = []
+    private var hasInitializedKnown = false
+    private var uidCache: [AudioObjectID: String] = [:]
     private lazy var devicesListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
         self?.queue.async { [weak self] in self?.devicesChanged() }
     }
     private lazy var restartListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
         self?.queue.async { [weak self] in
             guard let self else { return }
-            self.known = Set(Self.connected().keys)
+            if let current = self.connected() {
+                self.known = Set(current.keys)
+                self.hasInitializedKnown = true
+            }
         }
     }
 
     init() {
-        known = Set(Self.connected().keys)
+        if let initial = connected() {
+            known = Set(initial.keys)
+            hasInitializedKnown = true
+        }
         var devices = Self.devicesAddress
         var restart = Self.serviceRestartAddress
         AudioObjectAddPropertyListenerBlock(system, &devices, queue, devicesListener)
@@ -46,8 +54,13 @@ final class BluetoothAudio {
     }
 
     private func devicesChanged() {
-        let current = Self.connected()
+        guard let current = connected() else { return }
         let currentKeys = Set(current.keys)
+        guard hasInitializedKnown else {
+            known = currentKeys
+            hasInitializedKnown = true
+            return
+        }
         let addedKeys = currentKeys.subtracting(known)
         known = currentKeys
         if let key = addedKeys.first, let device = current[key] {
@@ -56,12 +69,17 @@ final class BluetoothAudio {
         }
     }
 
-    private static func connected() -> [String: AudioObjectID] {
+    private func connected() -> [String: AudioObjectID]? {
+        guard let outputs = AudioOutput.all() else { return nil }
+        var activeIDs = Set<AudioObjectID>()
         var result: [String: AudioObjectID] = [:]
-        for output in AudioOutput.all() where output.isBluetooth {
-            let key = AudioOutput.uid(of: output.id) ?? "id:\(output.id)"
-            result[key] = output.id
+        for output in outputs where output.isBluetooth {
+            activeIDs.insert(output.id)
+            guard let uid = AudioOutput.uid(of: output.id) ?? uidCache[output.id] else { continue }
+            uidCache[output.id] = uid
+            result[uid] = output.id
         }
+        uidCache = uidCache.filter { activeIDs.contains($0.key) }
         return result
     }
 }

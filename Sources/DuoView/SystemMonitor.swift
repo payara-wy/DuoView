@@ -85,7 +85,9 @@ final class SystemMonitor: ObservableObject {
     private var timer: Timer?
 
     init() {
-        audio.onChange = { [weak self] in self?.refresh() }
+        audio.onChange = { [weak self] in
+            self?.sampleQueue.async { [weak self] in self?.refreshAudioOnQueue() }
+        }
         startPathMonitoring()
         sampleQueue.async { [weak self] in self?.refreshOnQueue() }
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
@@ -111,7 +113,7 @@ final class SystemMonitor: ObservableObject {
             self.sampleQueue.async { [weak self] in
                 guard let self else { return }
                 self.pathInfo = info
-                self.refreshOnQueue()
+                self.refreshNetworkOnQueue()
             }
         }
         pathMonitor.start(queue: pathQueue)
@@ -125,6 +127,7 @@ final class SystemMonitor: ObservableObject {
         if paused {
             timer?.invalidate()
             timer = nil
+            sampleQueue.async { [weak self] in self?.lastValidRSSI = nil }
         } else {
             guard timer == nil else { return }
             refresh()
@@ -143,6 +146,25 @@ final class SystemMonitor: ObservableObject {
         next.volume = audioState.level
         next.isMuted = audioState.isMuted
         next.isBluetoothOutput = audioState.isBluetooth
+        publishIfChanged(next)
+    }
+
+    private func refreshAudioOnQueue() {
+        var next = latest
+        let audioState = audio.snapshot
+        next.volume = audioState.level
+        next.isMuted = audioState.isMuted
+        next.isBluetoothOutput = audioState.isBluetooth
+        publishIfChanged(next)
+    }
+
+    private func refreshNetworkOnQueue() {
+        var next = latest
+        next.network = readNetwork()
+        publishIfChanged(next)
+    }
+
+    private func publishIfChanged(_ next: Snapshot) {
         guard next != latest else { return }
         latest = next
         DispatchQueue.main.async { [weak self] in self?.snapshot = next }
@@ -184,7 +206,7 @@ final class SystemMonitor: ObservableObject {
 
         // CoreWLAN occasionally reports 0 while the interface stays associated.
         // Reuse the last good reading briefly, as the original project does.
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = Self.continuousSeconds()
         let rawRSSI = interface.rssiValue()
         let rssi: Int?
         if rawRSSI < 0 {
@@ -201,6 +223,18 @@ final class SystemMonitor: ObservableObject {
             return .hotspot
         }
         return .connected(bars: rssi.map(NetworkDisplay.wifiBars(forRSSI:)))
+    }
+
+    private static let timebase: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return info
+    }()
+
+    private static func continuousSeconds() -> Double {
+        let ticks = mach_continuous_time()
+        guard timebase.numer > 0, timebase.denom > 0 else { return 0 }
+        return Double(ticks) * Double(timebase.numer) / Double(timebase.denom) / 1e9
     }
 
     /// App + wired + compressed, the same parts Activity Monitor adds up for "Memory Used".

@@ -171,6 +171,11 @@ struct SettingsPanelView: View {
         Text(title).padding(.vertical, 4).padding(.top, 2)
     }
 
+    private func colorDescription(for keyPath: WritableKeyPath<AppSettings, Color?>) -> String {
+        guard settings[keyPath: keyPath] == nil else { return "自定义颜色" }
+        return AppSettings.followsMenuBarByDefault(keyPath) ? "跟随菜单栏" : "默认颜色"
+    }
+
     private func colorRow(_ title: String, keyPath: WritableKeyPath<AppSettings, Color?>,
                           indent: Bool = false) -> some View {
         HStack(spacing: 8) {
@@ -208,8 +213,8 @@ struct SettingsPanelView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(title)颜色")
-            .accessibilityValue(settings[keyPath: keyPath] == nil ? "跟随菜单栏" : "自定义颜色")
-            .help(settings[keyPath: keyPath] == nil ? "跟随菜单栏" : "自定义颜色")
+            .accessibilityValue(colorDescription(for: keyPath))
+            .help(colorDescription(for: keyPath))
             .accessibilityAddTraits(colorEditingState.activeKeyPath == keyPath ? .isSelected : [])
         }
         .padding(.leading, indent ? 14 : 0)

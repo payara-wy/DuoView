@@ -44,7 +44,7 @@ struct BatteryPanelView: View {
 
     private var powerSourceText: String {
         guard let battery = snapshot.battery else { return "电源适配器" }
-        return battery.isPluggedIn ? "电源适配器" : "电池"
+        return battery.state == .onBattery ? "电池" : "电源适配器"
     }
 
     private var heavyAppsSection: some View {
@@ -81,7 +81,7 @@ struct BatteryPanelView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("打开电池设置")
+        .accessibilityLabel(snapshot.battery == nil ? "打开系统电源设置" : "打开电池设置")
         .padding(.horizontal, 8).padding(.vertical, 4)
         .padding(.top, 2)
     }

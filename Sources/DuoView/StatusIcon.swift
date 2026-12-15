@@ -41,8 +41,8 @@ enum StatusIcon {
     }
 
     private static func defaultInk(for appearance: NSAppearance) -> NSColor {
-        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        return isDark ? .white : .black
+        _ = appearance
+        return .black
     }
 
     /// A user color that is achromatic (black/white/gray) adapts to the menu bar appearance
@@ -82,6 +82,7 @@ enum StatusIcon {
                      flash: DeviceFlash?, launch: LaunchAnimation?,
                      cpu: Double = 0, memory: Double = 0,
                      cpuVisible: Bool = true, memoryVisible: Bool = true,
+                     showCPU: Bool = true, showMemory: Bool = true,
                      cpuColor: NSColor? = nil, memoryColor: NSColor? = nil,
                      dimOpacity: CGFloat = defaultDim,
                      in view: NSView) {
@@ -93,7 +94,7 @@ enum StatusIcon {
             color.map { colorForBackground($0, effectiveAppearance: appearance) }
         }
 
-        let reservedWidth = ActivityMeter.width()
+        let reservedWidth = ActivityMeter.width(showCPU: showCPU, showMemory: showMemory)
         let totalWidth = displaySize + reservedWidth
         let originX = snapToPixel((view.bounds.width - totalWidth) / 2, in: view)
         let originY = snapToPixel((view.bounds.height - displaySize) / 2, in: view)
@@ -137,6 +138,7 @@ enum StatusIcon {
         // 2. CPU / memory bars drawn in 1:1 pixel-aligned point space.
         drawBars(cpu: cpu, memory: memory,
                  cpuVisible: cpuVisible, memoryVisible: memoryVisible,
+                 showCPU: showCPU, showMemory: showMemory,
                  defaultInk: baseInk,
                  cpuColor: resolve(cpuColor),
                  memoryColor: resolve(memoryColor),
@@ -145,18 +147,18 @@ enum StatusIcon {
                  in: view)
     }
 
-    private static func barGeometries(originX: CGFloat, in view: NSView) -> [BarGeometry] {
-        let s = AppSettings.shared
+    private static func barGeometries(originX: CGFloat, showCPU: Bool, showMemory: Bool,
+                                      in view: NSView) -> [BarGeometry] {
         let barWidth = ActivityMeter.barSize.width
         let barHeight = min(ActivityMeter.barSize.height, max(8, floor(view.bounds.height - 2)))
         let bottom = snapToPixel((view.bounds.height - barHeight) / 2, in: view)
         var x = originX + displaySize + ActivityMeter.leading
         var result: [BarGeometry] = []
-        if s.showCPU {
+        if showCPU {
             result.append(BarGeometry(kind: .cpu, x: x, bottom: bottom, width: barWidth, height: barHeight))
             x += barWidth + ActivityMeter.gap
         }
-        if s.showMemory {
+        if showMemory {
             result.append(BarGeometry(kind: .memory, x: x, bottom: bottom, width: barWidth, height: barHeight))
         }
         return result
@@ -164,10 +166,11 @@ enum StatusIcon {
 
     private static func drawBars(cpu: Double, memory: Double,
                                  cpuVisible: Bool, memoryVisible: Bool,
+                                 showCPU: Bool, showMemory: Bool,
                                  defaultInk: NSColor,
                                  cpuColor: NSColor?, memoryColor: NSColor?,
                                  dim: CGFloat, originX: CGFloat, in view: NSView) {
-        for g in barGeometries(originX: originX, in: view) {
+        for g in barGeometries(originX: originX, showCPU: showCPU, showMemory: showMemory, in: view) {
             let visible: Bool
             let level: Double
             let fillInk: NSColor
@@ -549,6 +552,8 @@ final class StatusIconView: NSView {
     private var memory = 0.0
     private var cpuVisible = false
     private var memoryVisible = false
+    private var showCPU = true
+    private var showMemory = true
     private var cpuColor: NSColor?
     private var memoryColor: NSColor?
     private var dimOpacity: CGFloat = StatusIcon.defaultDim
@@ -561,13 +566,15 @@ final class StatusIconView: NSView {
                 flash: DeviceFlash?, launch: LaunchAnimation?,
                 cpu: Double = 0, memory: Double = 0,
                 cpuVisible: Bool = true, memoryVisible: Bool = true,
+                showCPU: Bool = true, showMemory: Bool = true,
                 cpuColor: NSColor? = nil, memoryColor: NSColor? = nil,
                 dimOpacity: CGFloat = StatusIcon.defaultDim,
                 volumeDisplayStyle: VolumeDisplayStyle = .dots) {
         let changed = !hasDrawn || self.snapshot != snapshot || self.tint != tint ||
             self.volumeTint != volumeTint || self.flash != flash || self.launch != launch ||
             self.cpu != cpu || self.memory != memory || self.cpuVisible != cpuVisible ||
-            self.memoryVisible != memoryVisible || self.cpuColor != cpuColor ||
+            self.memoryVisible != memoryVisible || self.showCPU != showCPU ||
+            self.showMemory != showMemory || self.cpuColor != cpuColor ||
             self.memoryColor != memoryColor || self.dimOpacity != dimOpacity ||
             self.volumeDisplayStyle != volumeDisplayStyle
         self.snapshot = snapshot
@@ -579,6 +586,8 @@ final class StatusIconView: NSView {
         self.memory = memory
         self.cpuVisible = cpuVisible
         self.memoryVisible = memoryVisible
+        self.showCPU = showCPU
+        self.showMemory = showMemory
         self.cpuColor = cpuColor
         self.memoryColor = memoryColor
         self.dimOpacity = dimOpacity
@@ -592,6 +601,7 @@ final class StatusIconView: NSView {
                         flash: flash, launch: launch,
                         cpu: cpu, memory: memory,
                         cpuVisible: cpuVisible, memoryVisible: memoryVisible,
+                        showCPU: showCPU, showMemory: showMemory,
                         cpuColor: cpuColor, memoryColor: memoryColor,
                         dimOpacity: dimOpacity,
                         in: self)
