@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 payara
+
 import AppKit
 import Foundation
 
@@ -12,20 +15,34 @@ final class EnergyMonitor {
     }
 
     private struct Sample {
-        let t: UInt64
+        /// mach_absolute_time() ticks: used only for CPU deltas and CPU load denominator.
+        let cpuTimestamp: UInt64
+        /// mach_continuous_time() ticks: used only for the ten-minute window and cutoff.
+        let windowTimestamp: UInt64
         let user: UInt64
         let sys: UInt64
     }
 
+    private struct CollectedSample {
+        let cpuTimestamp: UInt64
+        let windowTimestamp: UInt64
+        let ticks: [pid_t: (user: UInt64, sys: UInt64)]
+    }
+
     private static let windowSeconds: Double = 600
+    private static let minimumObservationSeconds: Double = 60
     private static let sampleInterval: TimeInterval = 15
     private static let warmupDelay: TimeInterval = 1
     private static let threshold = 0.20
+    private static let taskInfoSize = Int32(MemoryLayout<proc_taskinfo>.size)
 
     /// Per-process ticks recorded by the background timer; old samples fall out of the window.
     private var history: [pid_t: [Sample]] = [:]
     private let sampleQueue = DispatchQueue(label: "DuoView.EnergyMonitor", qos: .utility)
     private var timer: Timer?
+    private var isCollecting = false
+    private var latestSampleID = 0
+    private var appliedSampleID = 0
 
     private init() {}
 
@@ -49,20 +66,25 @@ final class EnergyMonitor {
     /// at least 20% of the machine's total CPU capacity, highest first.
     func heavyApps(limit: Int = 6) -> [AppUsage] {
         guard limit > 0 else { return [] }
-        let now = mach_absolute_time()
-        let window = Self.absoluteTicks(for: Self.windowSeconds)
-        let cutoff = now >= window ? now - window : 0
+        let nowWindow = mach_continuous_time()
+        let cutoff = Self.cutoff(windowNow: nowWindow)
+        let minObservation = Self.clockTicks(for: Self.minimumObservationSeconds)
         let coreCount = Double(max(ProcessInfo.processInfo.activeProcessorCount, 1))
 
         var candidates: [(pid: pid_t, name: String, load: Double)] = []
         for (pid, allSamples) in history {
-            let samples = allSamples.filter { $0.t >= cutoff }
-            guard let first = samples.first, let last = samples.last, last.t > first.t else { continue }
-            let dUser = last.user >= first.user ? last.user - first.user : 0
-            let dSys = last.sys >= first.sys ? last.sys - first.sys : 0
-            let dt = last.t - first.t
-            guard dUser + dSys > 0 else { continue }
-            let load = (Double(dUser) + Double(dSys)) / Double(dt) / coreCount
+            let samples = allSamples.filter { $0.windowTimestamp >= cutoff }
+            guard samples.count >= 2,
+                  let first = samples.first,
+                  let last = samples.last,
+                  last.cpuTimestamp > first.cpuTimestamp else { continue }
+            let dtCPU = last.cpuTimestamp - first.cpuTimestamp
+            guard dtCPU >= minObservation else { continue }
+            guard last.user >= first.user, last.sys >= first.sys else { continue }
+            let dUser = last.user - first.user
+            let dSys = last.sys - first.sys
+            guard dUser > 0 || dSys > 0 else { continue }
+            let load = (Double(dUser) + Double(dSys)) / Double(dtCPU) / coreCount
             guard load >= Self.threshold else { continue }
             guard let name = appName(for: pid) else { continue }
             candidates.append((pid, name, load))
@@ -75,43 +97,61 @@ final class EnergyMonitor {
     }
 
     private func recordSample() {
+        guard !isCollecting else { return }
+        isCollecting = true
+        latestSampleID += 1
+        let sampleID = latestSampleID
+
+        // AppKit's runningApplications is documented as thread-safe and atomically returned.
+        let candidatePIDs = NSWorkspace.shared.runningApplications.compactMap { app -> pid_t? in
+            guard !app.isTerminated, app.activationPolicy == .regular,
+                  let name = app.localizedName, !name.isEmpty else { return nil }
+            return app.processIdentifier
+        }
+
         sampleQueue.async { [weak self] in
-            let sample = Self.collectProcessTicks()
+            let sample = Self.collectProcessTicks(pids: candidatePIDs)
             DispatchQueue.main.async {
-                self?.mergeSample(now: sample.now, current: sample.ticks)
+                guard let self else { return }
+                self.isCollecting = false
+                guard sampleID >= self.appliedSampleID else { return }
+                self.appliedSampleID = sampleID
+                self.mergeSample(cpuNow: sample.cpuTimestamp,
+                                 windowNow: sample.windowTimestamp,
+                                 current: sample.ticks,
+                                 authoritativePIDs: Set(candidatePIDs))
             }
         }
     }
 
-    private static func collectProcessTicks() -> (now: UInt64, ticks: [pid_t: (user: UInt64, sys: UInt64)]) {
-        let now = mach_absolute_time()
+    private static func collectProcessTicks(pids: [pid_t]) -> CollectedSample {
+        let cpuNow = mach_absolute_time()
+        let windowNow = mach_continuous_time()
         var current: [pid_t: (user: UInt64, sys: UInt64)] = [:]
-        var allPids = [pid_t](repeating: 0, count: 8192)
-        let n = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &allPids, Int32(allPids.count * MemoryLayout<pid_t>.size))
-        let count = Int(max(n, 0)) / MemoryLayout<pid_t>.size
-        for i in 0..<min(count, allPids.count) where allPids[i] > 0 {
-            let pid = allPids[i]
+        for pid in Set(pids) where pid > 0 {
             var info = proc_taskinfo()
-            let r = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, Int32(MemoryLayout<proc_taskinfo>.size))
-            guard r > 0 else { continue }
+            let r = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, Self.taskInfoSize)
+            guard r == Self.taskInfoSize else { continue }
             current[pid] = (info.pti_total_user, info.pti_total_system)
         }
-        return (now, current)
+        return CollectedSample(cpuTimestamp: cpuNow, windowTimestamp: windowNow, ticks: current)
     }
 
-    private func mergeSample(now: UInt64, current: [pid_t: (user: UInt64, sys: UInt64)]) {
-        let window = Self.absoluteTicks(for: Self.windowSeconds)
-        let cutoff = now >= window ? now - window : 0
+    private func mergeSample(cpuNow: UInt64, windowNow: UInt64,
+                             current: [pid_t: (user: UInt64, sys: UInt64)],
+                             authoritativePIDs: Set<pid_t>) {
+        let cutoff = Self.cutoff(windowNow: windowNow)
         for (pid, ticks) in current {
             var samples = history[pid] ?? []
+            samples.removeAll { $0.windowTimestamp < cutoff }
             if let last = samples.last, ticks.user < last.user || ticks.sys < last.sys {
                 samples.removeAll(keepingCapacity: true) // PID reused or counters reset
             }
-            samples.append(Sample(t: now, user: ticks.user, sys: ticks.sys))
-            samples.removeAll { $0.t < cutoff }
+            samples.append(Sample(cpuTimestamp: cpuNow, windowTimestamp: windowNow,
+                                  user: ticks.user, sys: ticks.sys))
             history[pid] = samples.isEmpty ? nil : samples
         }
-        let exited = history.keys.filter { current[$0] == nil }
+        let exited = history.keys.filter { !authoritativePIDs.contains($0) }
         for pid in exited { history[pid] = nil }
     }
 
@@ -129,15 +169,22 @@ final class EnergyMonitor {
         return info
     }()
 
-    private static func absoluteTicks(for seconds: Double) -> UInt64 {
+    private static func clockTicks(for seconds: Double) -> UInt64 {
         guard timebase.numer > 0 else { return 0 }
         return UInt64(seconds * 1e9 * Double(timebase.denom) / Double(timebase.numer))
+    }
+
+    private static func cutoff(windowNow: UInt64) -> UInt64 {
+        let window = clockTicks(for: windowSeconds)
+        return windowNow >= window ? windowNow - window : 0
     }
 }
 
 extension Battery {
     /// Opens the system Battery settings pane.
     static func openBatterySettings() {
-        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension")!)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
     }
 }

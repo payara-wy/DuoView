@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 payara
+
 import Foundation
 
 /// How far each part of the menu bar icon has appeared at launch. 0 = hidden, 1 = in place;
 /// springs go slightly past 1 before they settle.
-struct LaunchAnimation {
+struct LaunchAnimation: Equatable {
     static let duration = 1.4
     static let cpuBarStart = 0.75, memoryBarStart = 0.87
 

@@ -8,12 +8,16 @@ Run:  python3 Design/build_logo.py      (needs Google Chrome)
 """
 import math
 import pathlib
+import shutil
 import subprocess
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent
 ICNS = ROOT.parent / "Support" / "AppIcon.icns"
+ICNS.parent.mkdir(parents=True, exist_ok=True)
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+if not pathlib.Path(CHROME).exists():
+    raise SystemExit(f"Google Chrome not found at {CHROME}")
 BLACK, WHITE = "#0A0A0A", "#FFFFFF"
 
 
@@ -69,10 +73,13 @@ def png(svg, out, px, tmp):
     page.write_text('<!doctype html><style>body{margin:0}body>svg{display:block}</style>'
                     + svg.replace("<svg ", '<svg width="1024" height="1024" ', 1), encoding="utf-8")
     big = tmp / "big.png"
+    profile = tmp / "chrome-profile"
     subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=1",
+                    f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
                     "--default-background-color=00000000", "--window-size=1024,1024", f"--screenshot={big}",
-                    page.as_uri()], check=True, capture_output=True)
-    subprocess.run(["sips", "-z", str(px), str(px), str(big), "--out", str(out)], check=True, capture_output=True)
+                    page.as_uri()], check=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    subprocess.run(["sips", "-z", str(px), str(px), str(big), "--out", str(out)], check=True,
+                   timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
 
 
 def main():

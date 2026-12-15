@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 payara
+
 import SwiftUI
 
 /// The right-click settings panel: which sections the left-click panel shows,
@@ -9,19 +12,23 @@ struct SettingsPanelView: View {
     /// Set by the AppDelegate so resetting a color can detach the shared color panel.
     var onResetColor: ((WritableKeyPath<AppSettings, Color?>) -> Void)?
 
+    @Binding var activeColorKeyPath: WritableKeyPath<AppSettings, Color?>?
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            launchSection
-            Divider()
-            panelContentSection
-            Divider()
-            barsSection
-            Divider()
-            volumeSection
-            Divider()
-            colorsSection
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                launchSection
+                Divider()
+                panelContentSection
+                Divider()
+                barsSection
+                Divider()
+                volumeSection
+                Divider()
+                colorsSection
+            }
         }
-        .frame(width: 300)
+        .frame(width: 300, height: 560)
     }
 
     // MARK: - Left-click content
@@ -79,6 +86,12 @@ struct SettingsPanelView: View {
                     .font(.caption)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
+                if settings.launchAtLoginError?.contains("系统设置") == true {
+                    Button("打开登录项设置") {
+                        AppSettings.openLoginItemsSettings()
+                    }
+                    .controlSize(.small)
+                }
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
@@ -100,10 +113,9 @@ struct SettingsPanelView: View {
             colorRow("蓝牙音量", keyPath: \.bluetoothVolumeColor, indent: true)
             colorRow("CPU", keyPath: \.cpuColor)
             colorRow("内存", keyPath: \.memoryColor)
-            Text("注：饱和度 < 0.1 的色彩，将被默认重置为[黑/白]。")
+            Text("注：未自定义时跟随菜单栏；自定义颜色按所选颜色显示，深色模式下低对比颜色可能不易辨认。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 6)
         }
@@ -114,7 +126,11 @@ struct SettingsPanelView: View {
         HStack {
             Text(title)
             Spacer()
-            Toggle("", isOn: value).toggleStyle(.switch).controlSize(.small).labelsHidden()
+            Toggle(title, isOn: value)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .labelsHidden()
+                .accessibilityLabel(title)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -141,18 +157,28 @@ struct SettingsPanelView: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
                 .help("恢复默认")
+                .accessibilityLabel("恢复「\(title)」默认颜色")
             }
             // A swatch showing the current color; tapping it opens the system color panel.
             Button {
                 onPickColor?(keyPath)
             } label: {
                 let color = settings[keyPath: keyPath] ?? AppSettings.defaultColor(for: keyPath)
+                let isActive = activeColorKeyPath == keyPath
                 RoundedRectangle(cornerRadius: 5)
                     .fill(color)
                     .frame(width: 26, height: 18)
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary, lineWidth: 1))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5)
+                            .strokeBorder(isActive ? Color.accentColor : Color(nsColor: .quaternaryLabelColor),
+                                          lineWidth: isActive ? 2 : 1)
+                    )
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("\(title)颜色")
+            .accessibilityValue(settings[keyPath: keyPath] == nil ? "跟随菜单栏" : "自定义颜色")
+            .help(settings[keyPath: keyPath] == nil ? "跟随菜单栏" : "自定义颜色")
+            .accessibilityAddTraits(activeColorKeyPath == keyPath ? .isSelected : [])
         }
         .padding(.leading, indent ? 14 : 0)
         .padding(.vertical, 4)

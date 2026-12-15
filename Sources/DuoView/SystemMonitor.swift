@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from Status Trio (https://github.com/lingyired/status-trio),
+// Copyright 2026 lingyired, licensed under the Apache License, Version 2.0.
+// Modifications Copyright 2026 payara.
+//
+// Changes: adapted and simplified for DuoView.
+
 import Combine
 import CoreWLAN
 import Foundation
@@ -64,22 +71,23 @@ private struct NetworkPathInfo: Equatable, Sendable {
     var expensive = false
 }
 
-/// Polls system state every two seconds; volume changes arrive immediately.
+/// Polls system state on a private serial queue; UI snapshots are published on the main queue.
 final class SystemMonitor: ObservableObject {
     @Published private(set) var snapshot = Snapshot()
 
+    private let sampleQueue = DispatchQueue(label: "DuoView.SystemMonitor", qos: .utility)
     private let audio = AudioVolume()
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "DuoView.NetworkPath")
     private var pathInfo: NetworkPathInfo?
-    private var lastValidRSSI: (value: Int, date: Date)?
+    private var lastValidRSSI: (value: Int, uptime: TimeInterval)?
+    private var latest = Snapshot()
     private var timer: Timer?
 
     init() {
-        audio.onChange = { [weak self] in self?.refreshVolume() }
-        refreshVolume()
+        audio.onChange = { [weak self] in self?.refresh() }
         startPathMonitoring()
-        refresh()
+        sampleQueue.async { [weak self] in self?.refreshOnQueue() }
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
         timer.tolerance = 0.4
         RunLoop.main.add(timer, forMode: .common)
@@ -99,38 +107,40 @@ final class SystemMonitor: ObservableObject {
                 wireless: path.usesInterfaceType(.wifi),
                 expensive: path.isExpensive
             )
-            DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.sampleQueue.async { [weak self] in
                 guard let self else { return }
                 self.pathInfo = info
-                self.refresh()
+                self.refreshOnQueue()
             }
         }
         pathMonitor.start(queue: pathQueue)
     }
 
     func refresh() {
-        var next = snapshot
-        next.battery = Self.readBattery()
-        next.network = readNetwork()
-        next.volume = audio.level
-        next.isMuted = audio.isMuted
-        next.isBluetoothOutput = audio.isBluetooth
-        if next != snapshot { snapshot = next }
+        sampleQueue.async { [weak self] in self?.refreshOnQueue() }
     }
 
-    private func refreshVolume() {
-        var next = snapshot
-        next.volume = audio.level
-        next.isMuted = audio.isMuted
-        next.isBluetoothOutput = audio.isBluetooth
-        if next != snapshot { snapshot = next }
+    private func refreshOnQueue() {
+        var next = latest
+        next.battery = Self.readBattery()
+        next.network = readNetwork()
+        let audioState = audio.snapshot
+        next.volume = audioState.level
+        next.isMuted = audioState.isMuted
+        next.isBluetoothOutput = audioState.isBluetooth
+        guard next != latest else { return }
+        latest = next
+        DispatchQueue.main.async { [weak self] in self?.snapshot = next }
     }
 
     // MARK: - Readers
 
     private static func readBattery() -> Battery? {
-        let info = IOPSCopyPowerSourcesInfo().takeRetainedValue()
-        let sources = IOPSCopyPowerSourcesList(info).takeRetainedValue() as [CFTypeRef]
+        guard let infoRef = IOPSCopyPowerSourcesInfo() else { return nil }
+        let info = infoRef.takeRetainedValue()
+        guard let sourcesRef = IOPSCopyPowerSourcesList(info) else { return nil }
+        let sources = sourcesRef.takeRetainedValue() as [CFTypeRef]
         for source in sources {
             guard let d = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
                   d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
@@ -160,13 +170,14 @@ final class SystemMonitor: ObservableObject {
 
         // CoreWLAN occasionally reports 0 while the interface stays associated.
         // Reuse the last good reading briefly, as the original project does.
-        let now = Date()
+        let now = ProcessInfo.processInfo.systemUptime
         let rawRSSI = interface.rssiValue()
         let rssi: Int?
         if rawRSSI < 0 {
             lastValidRSSI = (rawRSSI, now)
             rssi = rawRSSI
-        } else if let cached = lastValidRSSI, now.timeIntervalSince(cached.date) <= 30 {
+        } else if let cached = lastValidRSSI, now >= cached.uptime,
+                  now - cached.uptime <= 30 {
             rssi = cached.value
         } else {
             rssi = nil
@@ -180,10 +191,15 @@ final class SystemMonitor: ObservableObject {
 
     /// App + wired + compressed, the same parts Activity Monitor adds up for "Memory Used".
     static func readMemory() -> Usage? {
+        let host = mach_host_self()
+        guard host != 0 else { return nil }
+        defer { mach_port_deallocate(mach_task_self_, host) }
+
+        var pageSize: vm_size_t = 0
+        guard host_page_size(host, &pageSize) == KERN_SUCCESS, pageSize > 0 else { return nil }
+
         var stats = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
-        let host = mach_host_self()
-        defer { mach_port_deallocate(mach_task_self_, host) }
         let result = withUnsafeMutablePointer(to: &stats) {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
                 host_statistics64(host, HOST_VM_INFO64, $0, &count)
@@ -192,13 +208,15 @@ final class SystemMonitor: ObservableObject {
         guard result == KERN_SUCCESS else { return nil }
         let pages = max(0, Double(stats.internal_page_count) - Double(stats.purgeable_count)
             + Double(stats.wire_count) + Double(stats.compressor_page_count))
-        return Usage(used: pages * Double(getpagesize()), total: Double(ProcessInfo.processInfo.physicalMemory))
+        return Usage(used: pages * Double(pageSize), total: Double(ProcessInfo.processInfo.physicalMemory))
     }
 }
 
 /// Each reader keeps its own previous sample, so separate users do not disturb each other.
 final class CPULoad {
     private var lastTicks: (busy: UInt64, total: UInt64)?
+
+    func reset() { lastTicks = nil }
 
     /// Load across all cores since the previous call; nil on the first one.
     func read() -> Double? {
@@ -217,6 +235,6 @@ final class CPULoad {
         let total = busy + UInt64(idle)
         defer { lastTicks = (busy, total) }
         guard let last = lastTicks, total > last.total, busy >= last.busy else { return nil }
-        return Double(busy - last.busy) / Double(total - last.total)
+        return min(max(Double(busy - last.busy) / Double(total - last.total), 0), 1)
     }
 }

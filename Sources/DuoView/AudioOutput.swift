@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 payara
+
 import CoreAudio
 
 /// A sound output device, used to detect Bluetooth headphones and speakers.
@@ -24,10 +27,15 @@ struct AudioOutput: Identifiable, Equatable {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var devices = audioAddress(kAudioHardwarePropertyDevices)
         var size = UInt32(0)
-        guard AudioObjectGetPropertyDataSize(system, &devices, 0, nil, &size) == noErr, size > 0 else { return [] }
-        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-        guard AudioObjectGetPropertyData(system, &devices, 0, nil, &size, &ids) == noErr else { return [] }
-        return ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.size).compactMap { id in
+        let idSize = UInt32(MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyDataSize(system, &devices, 0, nil, &size) == noErr,
+              size >= idSize, size % idSize == 0 else { return [] }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / Int(idSize))
+        let result = ids.withUnsafeMutableBufferPointer { buffer in
+            AudioObjectGetPropertyData(system, &devices, 0, nil, &size, buffer.baseAddress!)
+        }
+        guard result == noErr, size % idSize == 0 else { return [] }
+        return ids.prefix(Int(size) / Int(idSize)).compactMap { id in
             guard number(id, kAudioDevicePropertyDeviceCanBeDefaultDevice, kAudioObjectPropertyScopeOutput) == 1,
                   number(id, kAudioDevicePropertyIsHidden) != 1 else { return nil }
             return AudioOutput(id: id)
@@ -47,7 +55,9 @@ struct AudioOutput: Identifiable, Equatable {
         var property = audioAddress(selector, scope)
         var value = UInt32(0)
         var size = UInt32(MemoryLayout<UInt32>.size)
-        return AudioObjectGetPropertyData(device, &property, 0, nil, &size, &value) == noErr ? value : nil
+        guard AudioObjectGetPropertyData(device, &property, 0, nil, &size, &value) == noErr,
+              size == MemoryLayout<UInt32>.size else { return nil }
+        return value
     }
 }
 

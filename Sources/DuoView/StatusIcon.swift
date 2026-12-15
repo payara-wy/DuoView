@@ -1,7 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+// Portions adapted from Status Trio (https://github.com/lingyired/status-trio),
+// Copyright 2026 lingyired, licensed under the Apache License, Version 2.0.
+// Modifications Copyright 2026 payara.
+//
+// Changes: adapted and simplified for DuoView.
+
 import AppKit
 
 /// A Bluetooth device shown in place of Wi-Fi; `amount` fades it in and out (0...1).
-struct DeviceFlash {
+struct DeviceFlash: Equatable {
     var symbol: String
     var amount: CGFloat
     var scale: CGFloat = 1
@@ -48,9 +55,8 @@ enum StatusIcon {
         let blue = clamp(rgb.blueComponent)
         let maxC = max(red, green, blue)
         let minC = min(red, green, blue)
-        let saturation = maxC == 0 ? 0 : (maxC - minC) / maxC
-        guard saturation < 0.1 else { return rgb }
-        return defaultInk(for: effectiveAppearance)
+        _ = (maxC, minC)
+        return rgb
     }
 
     private static func snapToPixel(_ value: CGFloat, in view: NSView) -> CGFloat {
@@ -75,6 +81,7 @@ enum StatusIcon {
     static func draw(snapshot: Snapshot, tint: NSColor?, volumeTint: NSColor?,
                      flash: DeviceFlash?, launch: LaunchAnimation?,
                      cpu: Double = 0, memory: Double = 0,
+                     cpuVisible: Bool = true, memoryVisible: Bool = true,
                      cpuColor: NSColor? = nil, memoryColor: NSColor? = nil,
                      in view: NSView) {
         guard !view.bounds.isEmpty, let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -125,6 +132,7 @@ enum StatusIcon {
 
         // 2. CPU / memory bars drawn in 1:1 pixel-aligned point space.
         drawBars(cpu: cpu, memory: memory,
+                 cpuVisible: cpuVisible, memoryVisible: memoryVisible,
                  defaultInk: baseInk,
                  cpuColor: resolve(cpuColor),
                  memoryColor: resolve(memoryColor),
@@ -149,37 +157,57 @@ enum StatusIcon {
         return result
     }
 
-    private static func drawBars(cpu: Double, memory: Double, defaultInk: NSColor,
+    private static func drawBars(cpu: Double, memory: Double,
+                                 cpuVisible: Bool, memoryVisible: Bool,
+                                 defaultInk: NSColor,
                                  cpuColor: NSColor?, memoryColor: NSColor?,
                                  originX: CGFloat, in view: NSView) {
         for g in barGeometries(originX: originX, in: view) {
+            let visible: Bool
             let level: Double
             let fillInk: NSColor
             switch g.kind {
             case .cpu:
+                visible = cpuVisible
                 level = cpu
                 fillInk = cpuColor ?? defaultInk
             case .memory:
+                visible = memoryVisible
                 level = memory
                 fillInk = memoryColor ?? defaultInk
             }
-            let clamped = level.isFinite ? min(max(level, 0), 1) : 0
+            guard visible else { continue }
+            let clamped: CGFloat
+            if level.isFinite {
+                clamped = CGFloat(min(max(level, 0), 1))
+            } else {
+                clamped = 0
+            }
             let trackRect = view.backingAlignedRect(
                 NSRect(x: g.x, y: g.bottom, width: g.width, height: g.height),
                 options: .alignAllEdgesNearest
             )
             let radius = trackRect.width / 2
-            let rawFillHeight = min(trackRect.height, max(trackRect.width, trackRect.height * CGFloat(clamped)))
-            let fillHeight = min(trackRect.height, snapToPixel(rawFillHeight, in: view))
-            if fillHeight < trackRect.height {
-                defaultInk.withAlphaComponent(dim).setFill()
-                NSBezierPath(roundedRect: trackRect, xRadius: radius, yRadius: radius).fill()
-            }
+            let capsule = NSBezierPath(roundedRect: trackRect, xRadius: radius, yRadius: radius)
 
-            let fillRect = NSRect(x: trackRect.minX, y: trackRect.minY,
-                                  width: trackRect.width, height: fillHeight)
-            fillInk.setFill()
-            NSBezierPath(roundedRect: fillRect, xRadius: radius, yRadius: radius).fill()
+            if clamped < 1 {
+                defaultInk.withAlphaComponent(dim).setFill()
+                capsule.fill()
+            }
+            guard clamped > 0 else { continue }
+
+            if clamped == 1 {
+                fillInk.setFill()
+                capsule.fill()
+            } else {
+                NSGraphicsContext.current?.saveGraphicsState()
+                capsule.addClip()
+                fillInk.setFill()
+                NSBezierPath(rect: NSRect(x: trackRect.minX, y: trackRect.minY,
+                                          width: trackRect.width,
+                                          height: trackRect.height * clamped)).fill()
+                NSGraphicsContext.current?.restoreGraphicsState()
+            }
         }
     }
 
@@ -445,6 +473,56 @@ enum StatusIcon {
         context.scaleBy(x: scale, y: scale)
     }
 
+
+    static func accessibilitySummary(snapshot: Snapshot, cpu: Double, memory: Double,
+                                     settings: AppSettings) -> String {
+        var parts: [String] = []
+        if let battery = snapshot.battery {
+            let percent = Int((min(max(battery.level, 0), 1) * 100).rounded())
+            if battery.isCharging {
+                parts.append("正在充电，电量 \(percent)%")
+            } else if battery.isPluggedIn {
+                parts.append("已接通电源，未充电，电量 \(percent)%")
+            } else {
+                parts.append("使用电池，电量 \(percent)%")
+            }
+        } else {
+            parts.append("未检测到电池")
+        }
+        switch snapshot.network {
+        case .ethernet: parts.append("以太网已连接")
+        case .hotspot: parts.append("个人热点已连接")
+        case .off: parts.append("Wi-Fi 已关闭")
+        case .disconnected: parts.append("Wi-Fi 未连接")
+        case .connected(let bars):
+            switch bars {
+            case 3: parts.append("Wi-Fi 已连接，信号强")
+            case 2: parts.append("Wi-Fi 已连接，信号中等")
+            case 1: parts.append("Wi-Fi 已连接，信号弱")
+            case 0: parts.append("Wi-Fi 已连接，信号很弱")
+            default: parts.append("Wi-Fi 已连接")
+            }
+        }
+        if snapshot.isMuted {
+            parts.append("已静音")
+        } else if let volume = snapshot.volume, volume.isFinite {
+            let percent = Int((min(max(volume, 0), 1) * 100).rounded())
+            if snapshot.isBluetoothOutput {
+                parts.append("蓝牙输出，音量 \(percent)%")
+            } else {
+                parts.append("音量 \(percent)%")
+            }
+        }
+        if settings.showCPU {
+            let percent = Int((min(max(cpu.isFinite ? cpu : 0, 0), 1) * 100).rounded())
+            parts.append("CPU 使用率 \(percent)%")
+        }
+        if settings.showMemory {
+            let percent = Int((min(max(memory.isFinite ? memory : 0, 0), 1) * 100).rounded())
+            parts.append("内存使用率 \(percent)%")
+        }
+        return parts.joined(separator: "；")
+    }
 }
 
 /// Draws the entire menu bar icon in a single pixel-aligned pass; clicks pass through to the button.
@@ -456,14 +534,18 @@ final class StatusIconView: NSView {
     private var launch: LaunchAnimation?
     private var cpu = 0.0
     private var memory = 0.0
+    private var cpuVisible = false
+    private var memoryVisible = false
     private var cpuColor: NSColor?
     private var memoryColor: NSColor?
+    private var hasDrawn = false
 
     override var isOpaque: Bool { false }
 
     func update(snapshot: Snapshot, tint: NSColor?, volumeTint: NSColor?,
                 flash: DeviceFlash?, launch: LaunchAnimation?,
                 cpu: Double = 0, memory: Double = 0,
+                cpuVisible: Bool = true, memoryVisible: Bool = true,
                 cpuColor: NSColor? = nil, memoryColor: NSColor? = nil) {
         self.snapshot = snapshot
         self.tint = tint
@@ -472,15 +554,25 @@ final class StatusIconView: NSView {
         self.launch = launch
         self.cpu = cpu
         self.memory = memory
+        self.cpuVisible = cpuVisible
+        self.memoryVisible = memoryVisible
+        let changed = !hasDrawn || self.snapshot != snapshot || self.tint != tint ||
+            self.volumeTint != volumeTint || self.flash != flash || self.launch != launch ||
+            self.cpu != cpu || self.memory != memory || self.cpuVisible != cpuVisible ||
+            self.memoryVisible != memoryVisible || self.cpuColor != cpuColor ||
+            self.memoryColor != memoryColor
         self.cpuColor = cpuColor
         self.memoryColor = memoryColor
-        needsDisplay = true
+        hasDrawn = true
+        if changed { needsDisplay = true }
     }
 
     override func draw(_ dirtyRect: NSRect) {
         StatusIcon.draw(snapshot: snapshot, tint: tint, volumeTint: volumeTint,
                         flash: flash, launch: launch,
-                        cpu: cpu, memory: memory, cpuColor: cpuColor, memoryColor: memoryColor,
+                        cpu: cpu, memory: memory,
+                        cpuVisible: cpuVisible, memoryVisible: memoryVisible,
+                        cpuColor: cpuColor, memoryColor: memoryColor,
                         in: self)
     }
 

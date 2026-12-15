@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 payara
+
 import AppKit
 import SwiftUI
 
@@ -54,8 +57,8 @@ struct BatteryPanelView: View {
             } else {
                 ForEach(heavyApps, id: \.pid) { app in
                     HStack(spacing: 10) {
-                        AppIcon(pid: app.pid)
-                        Text(app.name).lineLimit(1).truncationMode(.tail)
+                        AppIcon(pid: app.pid).accessibilityHidden(true)
+                        Text(app.name).lineLimit(1).truncationMode(.tail).help(app.name)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 8).padding(.vertical, 2)
@@ -70,14 +73,15 @@ struct BatteryPanelView: View {
             onOpenBatterySettings()
         } label: {
             HStack(spacing: 8) {
-                Text("电池设置…")
+                Text(snapshot.battery == nil ? "系统电源设置…" : "电池设置…")
                 Spacer()
-                Image(systemName: "chevron.right").font(.caption)
+                Image(systemName: "chevron.right").font(.caption).accessibilityHidden(true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("打开电池设置")
         .padding(.horizontal, 8).padding(.vertical, 4)
         .padding(.top, 2)
     }
@@ -86,7 +90,11 @@ struct BatteryPanelView: View {
 /// A small icon for a running app, drawn from its icon service.
 struct AppIcon: View {
     let pid: pid_t
-    private static let cache = NSCache<NSString, NSImage>()
+    private static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 64
+        return cache
+    }()
 
     var body: some View {
         let image = Self.load(pid: pid)

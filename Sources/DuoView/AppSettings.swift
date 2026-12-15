@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 payara
+
 import AppKit
 import Combine
 import ServiceManagement
@@ -133,8 +136,10 @@ final class AppSettings: ObservableObject {
     /// Re-reads the real login-item state after System Settings or app activation.
     func refreshLaunchAtLoginStatus() {
         let status = SMAppService.mainApp.status
-        launchAtLogin = status == .enabled
-        launchAtLoginError = Self.launchAtLoginMessage(for: status)
+        let enabled = status == .enabled
+        let message = Self.launchAtLoginMessage(for: status)
+        if launchAtLogin != enabled { launchAtLogin = enabled }
+        if launchAtLoginError != message { launchAtLoginError = message }
     }
 
     /// Registers or unregisters the main app as a login item without leaving a stale toggle on failure.
@@ -154,7 +159,12 @@ final class AppSettings: ObservableObject {
         } catch {
             let status = service.status
             launchAtLogin = status == .enabled
-            launchAtLoginError = "无法更新开机自启动：\(error.localizedDescription)"
+            let nsError = error as NSError
+            if nsError.domain == "SMAppServiceErrorDomain" && nsError.code == 1 {
+                launchAtLoginError = "当前应用签名无效，请在“系统设置 › 通用 › 登录项”中重新允许 Duo View。"
+            } else {
+                launchAtLoginError = "无法更新开机自启动：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -169,6 +179,16 @@ final class AppSettings: ObservableObject {
         @unknown default:
             return "无法读取开机自启动状态。"
         }
+    }
+
+    /// Opens the system Login Items pane when the user needs to approve the service.
+    static func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    /// A display value for accessibility summaries and the active color panel.
+    func colorValue(for keyPath: WritableKeyPath<AppSettings, Color?>) -> Color {
+        self[keyPath: keyPath] ?? Self.defaultColor(for: keyPath)
     }
 
     /// The ring tint, honoring the user's colors. Returns nil when the default black should be used.
@@ -215,7 +235,8 @@ final class AppSettings: ObservableObject {
     }
 
     private static func color(from hex: String?) -> Color? {
-        guard let hex, hex.count == 6, let value = Int(hex, radix: 16) else { return nil }
+        guard let hex, hex.count == 6, hex.allSatisfy(\.isHexDigit),
+              let value = UInt32(hex, radix: 16) else { return nil }
         return Color(red: Double((value >> 16) & 0xFF) / 255,
                      green: Double((value >> 8) & 0xFF) / 255,
                      blue: Double(value & 0xFF) / 255)

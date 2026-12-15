@@ -1,7 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 payara
+
 import AppKit
 import Combine
 import Dispatch
 import SwiftUI
+
+final class ColorEditingState: ObservableObject {
+    @Published var activeKeyPath: WritableKeyPath<AppSettings, Color?>?
+}
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let monitor = SystemMonitor()
@@ -15,13 +22,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem!
     private var subscription: AnyCancellable?
     private var settingsSubscription: AnyCancellable?
-    private var colorKeyPath: WritableKeyPath<AppSettings, Color?>?
+    private var colorKeyPath: WritableKeyPath<AppSettings, Color?>? {
+        didSet { colorEditingState.activeKeyPath = colorKeyPath }
+    }
+    private let colorEditingState = ColorEditingState()
+    private var colorPanelObserver: NSObjectProtocol?
+    private var lastAccessibilitySummary: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: StatusIcon.statusItemLength())
         statusItem.autosaveName = "DuoView"
         if let button = statusItem.button {
             button.image = nil
+            button.setAccessibilityLabel("Duo View 状态")
+            button.setAccessibilityValue("正在读取系统状态")
+            button.setAccessibilityHelp("点按打开电池与能耗面板；在辅助功能操作中可选择“打开设置菜单”。")
+            button.setAccessibilityCustomActions([
+                NSAccessibilityCustomAction(name: "打开设置菜单") { [weak self] in
+                    self?.openAccessibilitySettingsMenu() ?? false
+                }
+            ])
+            iconView.setAccessibilityElement(false)
             iconView.frame = button.bounds
             iconView.autoresizingMask = [.width, .height]
             button.addSubview(iconView)
@@ -41,17 +62,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .sink { [weak self] in
                 guard let self else { return }
                 self.meter.settingsDidChange()
+                if AppSettings.shared.showHeavyApps { EnergyMonitor.shared.start() }
                 self.drawIcon(self.monitor.snapshot)
             }
-        EnergyMonitor.shared.start()
+        if AppSettings.shared.showHeavyApps { EnergyMonitor.shared.start() }
         meter.startLiveUpdates()
         bluetooth.onConnect = { [weak self] symbol in self?.showConnected(symbol) }
+        NotificationCenter.default.addObserver(self, selector: #selector(screenDidSleep),
+                                               name: NSWorkspace.screensDidSleepNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(screenDidWake),
+                                               name: NSWorkspace.screensDidWakeNotification, object: nil)
+        colorPanelObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: NSColorPanel.shared,
+            queue: .main
+        ) { [weak self] _ in self?.stopPickingColor(hidePanel: false) }
         playLaunchAnimation()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         AppSettings.shared.refreshLaunchAtLoginStatus()
     }
+
+    @objc private func screenDidSleep() { meter.setPaused(true) }
+    @objc private func screenDidWake() { meter.setPaused(false) }
 
     // MARK: - Menus & windows
 
@@ -82,7 +116,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func openSettingsWindow() {
         AppSettings.shared.refreshLaunchAtLoginStatus()
         if settingsWindowController == nil {
-            var view = SettingsPanelView()
+            var view = SettingsPanelView(activeColorKeyPath: Binding(
+                get: { [weak self] in self?.colorEditingState.activeKeyPath },
+                set: { [weak self] in self?.colorEditingState.activeKeyPath = $0 }
+            ))
             view.onPickColor = { [weak self] keyPath in self?.pickColor(keyPath) }
             view.onResetColor = { [weak self] keyPath in self?.resetColor(keyPath) }
             let hosting = NSHostingController(rootView: view)
@@ -116,11 +153,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Opens the matching menu. Menu presentation goes through `statusItem.menu`, so macOS
     /// positions it like any system menu bar menu — never flush against the screen edge.
     @objc private func handleClick() {
-        guard let event = NSApp.currentEvent, statusItem.button != nil else { return }
-        let menu = event.type == .rightMouseUp ? makeSettingsEntryMenu() : makeBatteryMenu()
+        guard statusItem.button != nil else { return }
+        let event = NSApp.currentEvent
+        let isRight = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        let menu = isRight ? makeSettingsEntryMenu() : makeBatteryMenu()
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
         statusItem.menu = nil
+    }
+
+    private func openAccessibilitySettingsMenu() -> Bool {
+        guard statusItem.button != nil else { return false }
+        let menu = makeSettingsEntryMenu()
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+        return true
     }
 
     private var settingsWindowController: NSWindowController?
@@ -147,15 +195,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// A color row tapped in the settings window: open the system color panel.
     func pickColor(_ keyPath: WritableKeyPath<AppSettings, Color?>) {
-        colorKeyPath = keyPath
         let panel = NSColorPanel.shared
+        panel.setTarget(nil)
+        panel.setAction(nil)
+        colorKeyPath = keyPath
         let settings = AppSettings.shared
         let color = settings[keyPath: keyPath] ?? AppSettings.defaultColor(for: keyPath)
+        panel.showsAlpha = false
         panel.color = color.nsColor
         panel.setTarget(self)
         panel.setAction(#selector(colorChanged(_:)))
-        panel.makeKeyAndOrderFront(nil)
         panel.isContinuous = true
+        panel.makeKeyAndOrderFront(nil)
     }
 
     private func resetColor(_ keyPath: WritableKeyPath<AppSettings, Color?>) {
@@ -193,7 +244,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
             guard let self else { return timer.invalidate() }
             let t = ProcessInfo.processInfo.systemUptime - start
-            self.launch = t < LaunchAnimation.duration ? LaunchAnimation(time: max(t, 0)) : nil
+            if t < 0 { return }
+            self.launch = t < LaunchAnimation.duration ? LaunchAnimation(time: t) : nil
             if t >= LaunchAnimation.cpuBarStart { self.meter.revealCPU() }
             if t >= LaunchAnimation.memoryBarStart { self.meter.revealMemory() }
             self.drawIcon(self.monitor.snapshot)
@@ -216,10 +268,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let volumeTint: NSColor? = snapshot.isBluetoothOutput
             ? s.bluetoothVolumeColor?.nsColor ?? AppSettings.defaultBluetoothVolumeColor.nsColor
             : s.volumeColor?.nsColor
+        let bars = meter.displayState()
         iconView.update(snapshot: snapshot, tint: tint, volumeTint: volumeTint,
                         flash: flash, launch: launch,
-                        cpu: meter.drawableCPU(), memory: meter.drawableMemory(),
+                        cpu: bars.cpu.level, memory: bars.memory.level,
+                        cpuVisible: bars.cpu.isVisible, memoryVisible: bars.memory.isVisible,
                         cpuColor: s.cpuColor?.nsColor, memoryColor: s.memoryColor?.nsColor)
+        let summary = StatusIcon.accessibilitySummary(snapshot: snapshot, cpu: meter.cpu,
+                                                       memory: meter.memory, settings: s)
+        if lastAccessibilitySummary != summary {
+            lastAccessibilitySummary = summary
+            statusItem.button?.setAccessibilityValue(summary)
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        stopPickingColor(hidePanel: false)
+        flashTimer?.invalidate()
+        flashTimer = nil
+        launchTimer?.invalidate()
+        launchTimer = nil
+        if let colorPanelObserver { NotificationCenter.default.removeObserver(colorPanelObserver) }
+        NotificationCenter.default.removeObserver(self)
     }
 
     /// Springs the device symbol in with a small bounce, holds it, then eases back to Wi-Fi.
@@ -233,6 +303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let t = ProcessInfo.processInfo.systemUptime - start
             if t >= end {
                 timer.invalidate()
+                self.flashTimer = nil
                 self.flash = nil
             } else if t >= leave {
                 let p = (t - leave) / (end - leave)

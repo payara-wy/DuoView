@@ -4,11 +4,42 @@ set -euo pipefail
 cd "$(dirname "$0")"
 ./build.sh
 VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Support/Info.plist)
+if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+  echo "error: invalid CFBundleShortVersionString: $VERSION" >&2
+  exit 1
+fi
 DMG="build/DuoView-$VERSION.dmg"
 STAGE=$(mktemp -d)
-chmod 755 "$STAGE" # mktemp makes it private, and the disk image keeps that
-trap 'rm -rf "$STAGE"' EXIT
-cp -R build/DuoView.app "$STAGE/"
+chmod 755 "$STAGE"
+MOUNT=""
+cleanup() {
+  if [[ -n "$MOUNT" ]]; then hdiutil detach "$MOUNT" -quiet 2>/dev/null || true; rmdir "$MOUNT" 2>/dev/null || true; fi
+  rm -rf "$STAGE"
+}
+trap cleanup EXIT
+ditto build/DuoView.app "$STAGE/DuoView.app"
 ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname DuoView -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG" >/dev/null
+
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+NOTARIZE="${NOTARIZE:-0}"
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+  codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG"
+  codesign --verify --strict --verbose=2 "$DMG"
+fi
+if [[ "$NOTARIZE" == "1" ]]; then
+  : "${NOTARY_PROFILE:?NOTARY_PROFILE is required when NOTARIZE=1}"
+  args=(submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait --timeout "${NOTARY_TIMEOUT:-30m}")
+  if [[ -n "${NOTARY_KEYCHAIN:-}" ]]; then args+=(--keychain "$NOTARY_KEYCHAIN"); fi
+  xcrun notarytool "${args[@]}"
+  xcrun stapler staple "$DMG"
+  xcrun stapler validate "$DMG"
+fi
+MOUNT=$(mktemp -d)
+hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$DMG" >/dev/null
+codesign --verify --deep --strict --verbose=2 "$MOUNT/DuoView.app"
+if [[ "$NOTARIZE" == "1" ]]; then
+  spctl --assess --type execute --verbose=4 "$MOUNT/DuoView.app"
+  spctl --assess --type install --verbose=4 "$DMG"
+fi
 echo "Packaged $DMG"
