@@ -32,6 +32,7 @@ final class BluetoothAudio {
     private var listenerRetryAttempts = 0
     private var knownInitGeneration = 0
     private var suppressConnectUntil: DispatchTime?
+    private var hasSuppressionBaseline = false
     private lazy var devicesListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
         self?.queue.async { [weak self] in self?.devicesChanged() }
     }
@@ -41,6 +42,7 @@ final class BluetoothAudio {
             self.uidCache.removeAll()
             self.known.removeAll()
             self.hasInitializedKnown = false
+            self.hasSuppressionBaseline = false
             self.suppressConnectUntil = .now() + .seconds(2)
             self.startKnownInitialization()
         }
@@ -101,14 +103,20 @@ final class BluetoothAudio {
         if let current = connected() {
             if let deadline = suppressConnectUntil, DispatchTime.now() < deadline {
                 known = Set(current.keys)
+                hasSuppressionBaseline = true
                 queue.asyncAfter(deadline: deadline) { [weak self] in
-                    guard let self, self.knownInitGeneration == generation else { return }
+                    guard let self,
+                          self.knownInitGeneration == generation,
+                          !self.hasInitializedKnown,
+                          self.suppressConnectUntil != nil else { return }
                     if let refreshed = self.connected() {
                         self.known = Set(refreshed.keys)
                         self.suppressConnectUntil = nil
+                        self.hasSuppressionBaseline = false
                         self.hasInitializedKnown = true
                     } else {
                         self.suppressConnectUntil = nil
+                        self.hasSuppressionBaseline = false
                         self.attemptKnownInitialization(generation: generation, attempt: 0)
                     }
                 }
@@ -151,11 +159,20 @@ final class BluetoothAudio {
         guard let current = connected() else { return }
         let currentKeys = Set(current.keys)
         if let deadline = suppressConnectUntil {
-            known = currentKeys
-            if DispatchTime.now() < deadline { return }
+            if DispatchTime.now() < deadline {
+                known = currentKeys
+                hasSuppressionBaseline = true
+                return
+            }
             suppressConnectUntil = nil
             hasInitializedKnown = true
-            return
+            let hadBaseline = hasSuppressionBaseline
+            hasSuppressionBaseline = false
+            if !hadBaseline {
+                known = currentKeys
+                return
+            }
+            // With a suppression baseline, continue to the diff below.
         }
         guard hasInitializedKnown else {
             known = currentKeys

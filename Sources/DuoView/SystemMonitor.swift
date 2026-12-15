@@ -71,7 +71,24 @@ private struct NetworkPathInfo: Equatable, Sendable {
     var expensive = false
 }
 
-/// Polls system state on a private serial queue; UI snapshots are published on the main queue.
+private final class WiFiEventBridge: NSObject, CWEventDelegate {
+    var onChange: (() -> Void)?
+
+    func powerStateDidChangeForWiFiInterface(withName interfaceName: String) {
+        onChange?()
+    }
+
+    func linkDidChangeForWiFiInterface(withName interfaceName: String) {
+        onChange?()
+    }
+
+    func linkQualityDidChangeForWiFiInterface(withName interfaceName: String,
+                                              rssi: Int, transmitRate: Double) {
+        onChange?()
+    }
+}
+
+/// Samples system state on a private serial queue; UI snapshots are published on the main queue.
 final class SystemMonitor: ObservableObject {
     @Published private(set) var snapshot = Snapshot()
 
@@ -79,17 +96,26 @@ final class SystemMonitor: ObservableObject {
     private let audio = AudioVolume()
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "DuoView.NetworkPath")
+    private let wifiBridge = WiFiEventBridge()
     private var pathInfo: NetworkPathInfo?
     private var lastValidRSSI: (value: Int, uptime: TimeInterval)?
     private var latest = Snapshot()
     private var timer: DispatchSourceTimer?
+    private var powerSourceRunLoopSource: CFRunLoopSource?
+    private var lowPowerObserver: NSObjectProtocol?
+    private var wifiEventsStarted = false
     private var isPaused = false
 
     init() {
         audio.onChange = { [weak self] in
             self?.sampleQueue.async { [weak self] in self?.refreshAudioOnQueue() }
         }
+        wifiBridge.onChange = { [weak self] in
+            self?.sampleQueue.async { [weak self] in self?.refreshNetworkOnQueue() }
+        }
         startPathMonitoring()
+        startBatteryMonitoring()
+        startWiFiMonitoring()
         sampleQueue.async { [weak self] in self?.refreshOnQueue() }
         startTimer()
     }
@@ -97,13 +123,23 @@ final class SystemMonitor: ObservableObject {
     deinit {
         timer?.cancel()
         timer = nil
+        if let source = powerSourceRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            powerSourceRunLoopSource = nil
+        }
+        if let lowPowerObserver {
+            NotificationCenter.default.removeObserver(lowPowerObserver)
+            self.lowPowerObserver = nil
+        }
+        stopWiFiMonitoring()
         pathMonitor.cancel()
     }
 
+    /// Low-frequency fallback for cases where an event was missed.
     private func startTimer() {
         guard timer == nil else { return }
         let t = DispatchSource.makeTimerSource(queue: sampleQueue)
-        t.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2), leeway: .milliseconds(400))
+        t.schedule(deadline: .now() + .seconds(30), repeating: .seconds(30), leeway: .seconds(3))
         t.setEventHandler { [weak self] in self?.refreshOnQueue() }
         t.resume()
         timer = t
@@ -112,6 +148,45 @@ final class SystemMonitor: ObservableObject {
     private func stopTimer() {
         timer?.cancel()
         timer = nil
+    }
+
+    private func startBatteryMonitoring() {
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        if let source = IOPSNotificationCreateRunLoopSource({ ctx in
+            guard let ctx else { return }
+            let monitor = Unmanaged<SystemMonitor>.fromOpaque(ctx).takeUnretainedValue()
+            monitor.sampleQueue.async { [weak monitor] in monitor?.refreshBatteryOnQueue() }
+        }, context)?.takeRetainedValue() {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+            powerSourceRunLoopSource = source
+        }
+        lowPowerObserver = NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.sampleQueue.async { [weak self] in self?.refreshBatteryOnQueue() }
+        }
+    }
+
+    private func startWiFiMonitoring() {
+        let client = CWWiFiClient.shared()
+        client.delegate = wifiBridge
+        let events: [CWEventType] = [.powerDidChange, .linkDidChange, .linkQualityDidChange]
+        for event in events {
+            try? client.startMonitoringEvent(with: event)
+        }
+        wifiEventsStarted = true
+    }
+
+    private func stopWiFiMonitoring() {
+        guard wifiEventsStarted else { return }
+        wifiEventsStarted = false
+        let client = CWWiFiClient.shared()
+        try? client.stopMonitoringAllEvents()
+        if client.delegate === wifiBridge {
+            client.delegate = nil
+        }
     }
 
     private func startPathMonitoring() {
@@ -139,15 +214,19 @@ final class SystemMonitor: ObservableObject {
     func setPaused(_ paused: Bool) {
         if paused {
             stopTimer()
-            sampleQueue.sync {
-                isPaused = true
-                lastValidRSSI = nil
+            stopWiFiMonitoring()
+            sampleQueue.async { [weak self] in
+                guard let self else { return }
+                self.isPaused = true
+                self.lastValidRSSI = nil
             }
         } else {
-            sampleQueue.sync {
-                isPaused = false
+            startWiFiMonitoring()
+            sampleQueue.async { [weak self] in
+                guard let self else { return }
+                self.isPaused = false
+                self.refreshOnQueue()
             }
-            refresh()
             startTimer()
         }
     }
@@ -161,6 +240,13 @@ final class SystemMonitor: ObservableObject {
         next.volume = audioState.level
         next.isMuted = audioState.isMuted
         next.isBluetoothOutput = audioState.isBluetooth
+        publishIfChanged(next)
+    }
+
+    private func refreshBatteryOnQueue() {
+        guard !isPaused else { return }
+        var next = latest
+        next.battery = Self.readBattery()
         publishIfChanged(next)
     }
 

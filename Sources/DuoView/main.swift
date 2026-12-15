@@ -473,10 +473,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let eased = p * p * p
                 self.flash = DeviceFlash(symbol: symbol, amount: 1 - eased, scale: 1 - 0.5 * eased)
             } else if t >= settle {
-                if isResting { return }
-                isResting = true
-                self.flash = DeviceFlash(symbol: symbol, amount: 1)
-                timer.schedule(deadline: .now() + max(0, leave - t), repeating: .never, leeway: .milliseconds(5))
+                let remaining = max(0.002, leave - t + 0.002)
+                if !isResting {
+                    isResting = true
+                    self.flash = DeviceFlash(symbol: symbol, amount: 1)
+                }
+                timer.schedule(deadline: .now() + remaining, repeating: .never, leeway: .milliseconds(5))
             } else {
                 let spring = 1 - exp(-8 * t) * cos(13 * t)
                 self.flash = DeviceFlash(symbol: symbol, amount: 1 - pow(1 - min(t / 0.25, 1), 3),

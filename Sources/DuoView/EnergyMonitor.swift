@@ -55,9 +55,19 @@ final class EnergyMonitor {
         let startUsec: UInt64
     }
 
+    private struct RawRegularApp {
+        let pid: pid_t
+        let bundleURL: URL
+    }
+
     private struct RegularApp {
         let pid: pid_t
         let bundlePrefixes: [String]
+    }
+
+    private enum CachedOwner {
+        case owned(ProcessKey)
+        case unowned
     }
 
     private typealias ResponsibilityFn = @convention(c) (pid_t) -> pid_t
@@ -80,7 +90,10 @@ final class EnergyMonitor {
     /// Deltas from helpers that exited inside the window, retained until the window expires.
     private var retiredDeltas: [ProcessKey: [RetiredSegment]] = [:]
     /// Stable PID ownership cache keyed by process start time to survive PID reuse.
-    private var ownerCache: [ProcessKey: ProcessKey] = [:]
+    private var ownerCache: [ProcessKey: CachedOwner] = [:]
+    private var lastRegularKeys: Set<ProcessKey> = []
+    /// Resolved bundle prefixes cached by URL; only accessed on sampleQueue.
+    private var bundlePrefixCache: [URL: [String]] = [:]
     private let sampleQueue = DispatchQueue(label: "DuoView.EnergyMonitor", qos: .utility)
     private var timer: Timer?
     private var warmupTimer: Timer?
@@ -206,25 +219,16 @@ final class EnergyMonitor {
         let sampleID = latestSampleID
 
         // AppKit's runningApplications is documented as thread-safe and atomically returned.
-        let regularApps: [RegularApp] = NSWorkspace.shared.runningApplications.compactMap { app in
+        let rawApps: [RawRegularApp] = NSWorkspace.shared.runningApplications.compactMap { app in
             guard !app.isTerminated, app.activationPolicy == .regular,
                   let name = app.localizedName, !name.isEmpty,
                   let url = app.bundleURL else { return nil }
-            let raw = url.path + "/"
-            var prefixes = [raw]
-            if let canonical = Self.canonicalPath(url.path) {
-                let prefix = canonical + "/"
-                if !prefixes.contains(prefix) { prefixes.append(prefix) }
-            }
-            let resolved = url.resolvingSymlinksInPath().path + "/"
-            if !prefixes.contains(resolved) { prefixes.append(resolved) }
-            return RegularApp(pid: app.processIdentifier, bundlePrefixes: prefixes)
-        }.sorted {
-            ($0.bundlePrefixes.map(\.count).max() ?? 0) > ($1.bundlePrefixes.map(\.count).max() ?? 0)
+            return RawRegularApp(pid: app.processIdentifier, bundleURL: url)
         }
 
         sampleQueue.async { [weak self] in
             guard let self else { return }
+            let regularApps = self.resolveRegularApps(rawApps)
             let sample = self.collectProcessTicks(regularApps: regularApps)
             DispatchQueue.main.async {
                 guard self.isRunning, sampleID > self.appliedSampleID else { return }
@@ -234,6 +238,30 @@ final class EnergyMonitor {
                                  windowNow: sample.windowTimestamp,
                                  current: sample.ticks)
             }
+        }
+    }
+
+    private func resolveRegularApps(_ rawApps: [RawRegularApp]) -> [RegularApp] {
+        let activeURLs = Set(rawApps.map(\.bundleURL))
+        bundlePrefixCache = bundlePrefixCache.filter { activeURLs.contains($0.key) }
+        return rawApps.map { raw in
+            let prefixes: [String]
+            if let cached = bundlePrefixCache[raw.bundleURL] {
+                prefixes = cached
+            } else {
+                var list = [raw.bundleURL.path + "/"]
+                if let canonical = Self.canonicalPath(raw.bundleURL.path) {
+                    let prefix = canonical + "/"
+                    if !list.contains(prefix) { list.append(prefix) }
+                }
+                let resolved = raw.bundleURL.resolvingSymlinksInPath().path + "/"
+                if !list.contains(resolved) { list.append(resolved) }
+                bundlePrefixCache[raw.bundleURL] = list
+                prefixes = list
+            }
+            return RegularApp(pid: raw.pid, bundlePrefixes: prefixes)
+        }.sorted {
+            ($0.bundlePrefixes.map(\.count).max() ?? 0) > ($1.bundlePrefixes.map(\.count).max() ?? 0)
         }
     }
 
@@ -269,17 +297,33 @@ final class EnergyMonitor {
 
         var activeKeys = Set<ProcessKey>()
         let regularKeys = Set(regularApps.compactMap { keyOf[$0.pid] })
+        if regularKeys != lastRegularKeys {
+            ownerCache = ownerCache.filter {
+                if case .owned = $0.value { return true }
+                return false
+            }
+            lastRegularKeys = regularKeys
+        }
         var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         func owner(for pid: pid_t) -> ProcessKey? {
             guard let key = keyOf[pid] else { return nil }
             activeKeys.insert(key)
-            if let cached = ownerCache[key], regularKeys.contains(cached) { return cached }
+            if let cached = ownerCache[key] {
+                switch cached {
+                case .owned(let ownerKey) where regularKeys.contains(ownerKey):
+                    return ownerKey
+                case .unowned:
+                    return nil
+                case .owned:
+                    break // Original owner exited; resolve again.
+                }
+            }
 
             if let fn = Self.responsiblePID {
                 let responsible = fn(pid)
                 if responsible > 0, let responsibleKey = keyOf[responsible],
                    regularSet.contains(responsible) {
-                    ownerCache[key] = responsibleKey
+                    ownerCache[key] = .owned(responsibleKey)
                     return responsibleKey
                 }
             }
@@ -288,7 +332,7 @@ final class EnergyMonitor {
             var hops = 0
             while current > 1 && hops < 16 {
                 if regularSet.contains(current), let ownerKey = keyOf[current] {
-                    ownerCache[key] = ownerKey
+                    ownerCache[key] = .owned(ownerKey)
                     return ownerKey
                 }
                 guard let parent = ppidOf[current], parent != current else { break }
@@ -302,10 +346,11 @@ final class EnergyMonitor {
                 if let match = regularApps.first(where: { app in
                     app.bundlePrefixes.contains { path.hasPrefix($0) }
                 }), let ownerKey = keyOf[match.pid] {
-                    ownerCache[key] = ownerKey
+                    ownerCache[key] = .owned(ownerKey)
                     return ownerKey
                 }
             }
+            ownerCache[key] = .unowned
             return nil
         }
 
