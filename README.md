@@ -3,9 +3,9 @@
 Duo View 是一个原生 macOS 菜单栏状态应用：把 **电池、Wi‑Fi、音量** 合并成一个紧凑图标，并在右侧附上 **CPU / 内存活动条**。它基于 [Status Trio](https://github.com/lingyired/status-trio) 精简并改造，面向 Apple Silicon Mac。
 
 <p align="center">
-  <img src="assets/demo-wifi.svg" width="30%" alt="Wi-Fi 已连接：供电中，绿色电量圈">
-  <img src="assets/demo-airpods.svg" width="30%" alt="蓝牙音频连接：中心显示 AirPods">
-  <img src="assets/demo-volume.svg" width="30%" alt="音量指示：底部圆点 3/4">
+  <img src="assets/demo-wifi.svg?v=2" width="30%" alt="Wi-Fi 已连接：供电中，绿色电量圈">
+  <img src="assets/demo-airpods.svg?v=2" width="30%" alt="蓝牙音频连接：中心显示 AirPods">
+  <img src="assets/demo-volume.svg?v=2" width="30%" alt="音量指示：底部圆点 3/4">
 </p>
 
 ## 功能
