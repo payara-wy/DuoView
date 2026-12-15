@@ -41,7 +41,7 @@ final class AppSettings: ObservableObject {
         case \.batteryLowColor: return defaultLowColor
         case \.batteryCriticalColor: return defaultCriticalColor
         case \.bluetoothVolumeColor: return defaultBluetoothVolumeColor
-        default: return Color(nsColor: .labelColor)
+        default: return .black
         }
     }
 
@@ -141,6 +141,8 @@ final class AppSettings: ObservableObject {
 
     private let defaults = UserDefaults.standard
     private var lastPersistedDimOpacity: Double
+    private var lastPersistedHex: [String: String] = [:]
+    private var isApplyingStoredColor = false
 
     private init() {
         let d = defaults
@@ -154,6 +156,7 @@ final class AppSettings: ObservableObject {
             .map(Self.clampedDimOpacity) ?? Self.defaultDimOpacity
         dimOpacity = initialDimOpacity
         lastPersistedDimOpacity = initialDimOpacity
+        isApplyingStoredColor = true
         batteryColor = Self.color(from: d.string(forKey: Keys.batteryColor))
         batteryChargingColor = Self.color(from: d.string(forKey: Keys.batteryChargingColor))
         batteryPluggedInColor = Self.color(from: d.string(forKey: Keys.batteryPluggedInColor))
@@ -163,6 +166,10 @@ final class AppSettings: ObservableObject {
         bluetoothVolumeColor = Self.color(from: d.string(forKey: Keys.bluetoothVolumeColor))
         cpuColor = Self.color(from: d.string(forKey: Keys.cpuColor))
         memoryColor = Self.color(from: d.string(forKey: Keys.memoryColor))
+        isApplyingStoredColor = false
+        for key in Self.colorKeys {
+            if let hex = d.string(forKey: key) { lastPersistedHex[key] = hex.uppercased() }
+        }
         // Sync with the real login item, in case the user changed it in System Settings.
         let loginStatus = SMAppService.mainApp.status
         launchAtLogin = Self.isRegistered(loginStatus)
@@ -252,9 +259,19 @@ final class AppSettings: ObservableObject {
 
     /// KeyPath-based writes; @State/@Binding macros aren't available under Command Line Tools,
     /// so the panel routes optional-color writes through here.
+    private static let colorKeys: [String] = [
+        Keys.batteryColor, Keys.batteryChargingColor, Keys.batteryPluggedInColor,
+        Keys.batteryLowColor, Keys.batteryCriticalColor, Keys.volumeColor,
+        Keys.bluetoothVolumeColor, Keys.cpuColor, Keys.memoryColor
+    ]
+
+    static func currentAppearance() -> NSAppearance {
+        NSApp?.effectiveAppearance ?? NSAppearance.currentDrawing()
+    }
+
     private static func normalizeToSRGB(_ color: Color) -> (color: Color, hex: String)? {
         var resolved: NSColor?
-        NSApp.effectiveAppearance.performAsCurrentDrawingAppearance {
+        currentAppearance().performAsCurrentDrawingAppearance {
             resolved = NSColor(color).usingColorSpace(.sRGB)
         }
         guard let c = resolved else { return nil }
@@ -268,14 +285,38 @@ final class AppSettings: ObservableObject {
         return (normalized, hex)
     }
 
+    private func key(for keyPath: WritableKeyPath<AppSettings, Color?>) -> String? {
+        switch keyPath {
+        case \.batteryColor: return Keys.batteryColor
+        case \.batteryChargingColor: return Keys.batteryChargingColor
+        case \.batteryPluggedInColor: return Keys.batteryPluggedInColor
+        case \.batteryLowColor: return Keys.batteryLowColor
+        case \.batteryCriticalColor: return Keys.batteryCriticalColor
+        case \.volumeColor: return Keys.volumeColor
+        case \.bluetoothVolumeColor: return Keys.bluetoothVolumeColor
+        case \.cpuColor: return Keys.cpuColor
+        case \.memoryColor: return Keys.memoryColor
+        default: return nil
+        }
+    }
+
     func setColor(_ keyPath: WritableKeyPath<AppSettings, Color?>, to color: Color?) {
+        guard let key = key(for: keyPath) else { return }
         let normalized: Color?
         if let color {
             guard let converted = Self.normalizeToSRGB(color) else { return }
             normalized = converted.color
+            if lastPersistedHex[key] == converted.hex,
+               self[keyPath: keyPath] != nil { return }
+            lastPersistedHex[key] = converted.hex
+            defaults.set(converted.hex, forKey: key)
         } else {
             normalized = nil
+            if lastPersistedHex[key] == nil, self[keyPath: keyPath] == nil { return }
+            lastPersistedHex[key] = nil
+            defaults.removeObject(forKey: key)
         }
+        isApplyingStoredColor = true
         switch keyPath {
         case \.batteryColor: batteryColor = normalized
         case \.batteryChargingColor: batteryChargingColor = normalized
@@ -288,16 +329,21 @@ final class AppSettings: ObservableObject {
         case \.memoryColor: memoryColor = normalized
         default: break
         }
+        isApplyingStoredColor = false
     }
 
     // MARK: - Color <-> hex
 
     private func persistColor(_ color: Color?, forKey key: String) {
+        if isApplyingStoredColor { return }
         guard let color else {
+            lastPersistedHex[key] = nil
             defaults.removeObject(forKey: key)
             return
         }
         guard let normalized = Self.normalizeToSRGB(color) else { return }
+        guard lastPersistedHex[key] != normalized.hex else { return }
+        lastPersistedHex[key] = normalized.hex
         defaults.set(normalized.hex, forKey: key)
     }
 
@@ -313,7 +359,7 @@ final class AppSettings: ObservableObject {
 extension Color {
     var nsColor: NSColor {
         var result = NSColor(self)
-        NSApp.effectiveAppearance.performAsCurrentDrawingAppearance {
+        AppSettings.currentAppearance().performAsCurrentDrawingAppearance {
             result = NSColor(self).usingColorSpace(.sRGB) ?? NSColor(self)
         }
         return result

@@ -30,6 +30,8 @@ final class ActivityMeter {
     private var isPaused = false
     private var sampleCPU = true
     private var sampleMemory = true
+    private var generation: UInt64 = 0
+    private var queueGeneration: UInt64 = 0
     private(set) var cpu = 0.0
     private(set) var memory = 0.0
     private var isCPURevealed = true
@@ -83,19 +85,18 @@ final class ActivityMeter {
     /// Starts or stops the polling timer as the bar visibility settings change.
     func settingsDidChange() {
         let s = AppSettings.shared
-        if !s.showCPU {
-            cpu = 0
-            sampleQueue.async { [weak self] in self?.cpuLoad.reset() }
-        }
+        generation &+= 1
+        if !s.showCPU { cpu = 0 }
         if !s.showMemory { memory = 0 }
         updateSamplingState()
     }
 
     func setPaused(_ paused: Bool) {
+        generation &+= 1
         isPaused = paused
         if paused {
             stopTimer()
-            sampleQueue.async { [weak self] in self?.cpuLoad.reset() }
+            updateSamplingState()
         } else {
             updateSamplingState()
         }
@@ -110,18 +111,18 @@ final class ActivityMeter {
         let s = AppSettings.shared
         let showCPU = s.showCPU
         let showMemory = s.showMemory
-        guard showCPU || showMemory, !isPaused else {
+        let currentGeneration = generation
+        let shouldSample = (showCPU || showMemory) && !isPaused
+        if !shouldSample {
             stopTimer()
-            sampleQueue.async { [weak self] in
-                self?.sampleCPU = false
-                self?.sampleMemory = false
-            }
-            return
         }
-        sampleQueue.async { [weak self] in
-            self?.sampleCPU = showCPU
-            self?.sampleMemory = showMemory
+        sampleQueue.sync {
+            queueGeneration = currentGeneration
+            sampleCPU = showCPU
+            sampleMemory = showMemory
+            if !showCPU || isPaused { cpuLoad.reset() }
         }
+        guard shouldSample else { return }
         if timer == nil {
             let timer = DispatchSource.makeTimerSource(queue: sampleQueue)
             timer.schedule(deadline: .now(), repeating: .milliseconds(500), leeway: .milliseconds(150))
@@ -132,10 +133,11 @@ final class ActivityMeter {
     }
 
     private func sampleOnQueue() {
+        let gen = queueGeneration
         let cpuValue = sampleCPU ? cpuLoad.read() : nil
         let memoryValue = sampleMemory ? SystemMonitor.readMemory()?.fraction : nil
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.isPaused else { return }
+            guard let self, !self.isPaused, gen == self.generation else { return }
             let s = AppSettings.shared
             var changed = false
             if s.showCPU, let c = cpuValue, c != self.cpu,

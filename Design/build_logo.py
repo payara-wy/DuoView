@@ -11,12 +11,11 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent
 ICNS = ROOT.parent / "Support" / "AppIcon.icns"
-ICNS.parent.mkdir(parents=True, exist_ok=True)
-CHROME = None
 BLACK, WHITE = "#0A0A0A", "#FFFFFF"
 
 
@@ -67,6 +66,18 @@ def icon(size=620):
             f'<rect width="200" height="200" fill="{WHITE}" mask="url(#m)"/></svg></svg>\n')
 
 
+def run_checked(command, **kwargs):
+    try:
+        subprocess.run(command, check=True, **kwargs)
+    except subprocess.CalledProcessError as exc:
+        if exc.stderr:
+            if isinstance(exc.stderr, bytes):
+                print(exc.stderr.decode(errors="replace"), end="", file=sys.stderr)
+            else:
+                print(exc.stderr, end="", file=sys.stderr)
+        raise
+
+
 def png(svg, out, px, tmp, chrome):
     page = tmp / "page.html"
     page.write_text('<!doctype html><style>body{margin:0}body>svg{display:block}</style>'
@@ -74,19 +85,20 @@ def png(svg, out, px, tmp, chrome):
     big = tmp / "big.png"
     big.unlink(missing_ok=True)
     profile = tmp / "chrome-profile"
-    subprocess.run([chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=1",
-                    f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
-                    "--default-background-color=00000000", "--window-size=1024,1024", f"--screenshot={big}",
-                    page.as_uri()], check=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    run_checked([chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=1",
+                 f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
+                 "--default-background-color=00000000", "--window-size=1024,1024", f"--screenshot={big}",
+                 page.as_uri()], timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     if not big.is_file():
         raise RuntimeError(f"Chrome did not produce {big}")
-    subprocess.run(["sips", "-z", str(px), str(px), str(big), "--out", str(out)], check=True,
-                   timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    run_checked(["sips", "-z", str(px), str(px), str(big), "--out", str(out)],
+                timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
 
 
 def main():
-    chrome = os.environ.get("CHROME_BIN", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-    if not pathlib.Path(chrome).is_file():
+    ICNS.parent.mkdir(parents=True, exist_ok=True)
+    chrome = os.environ.get("CHROME_BIN") or "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    if not (pathlib.Path(chrome).is_file() or shutil.which(chrome)):
         raise SystemExit(f"Google Chrome not found at {chrome}")
     if shutil.which("sips") is None:
         raise SystemExit("sips not found in PATH")
@@ -105,7 +117,7 @@ def main():
                 # Tiny sizes get a larger mark so the dots survive.
                 svg = icon(780 if px <= 32 else 700 if px <= 64 else 620)
                 png(svg, iconset / f"icon_{points}x{points}{'@2x' if scale == 2 else ''}.png", px, tmp, chrome)
-        subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(ICNS)], check=True, timeout=60)
+        run_checked(["iconutil", "-c", "icns", str(iconset), "-o", str(ICNS)], timeout=60)
 
 
 if __name__ == "__main__":

@@ -147,7 +147,13 @@ struct SettingsPanelView: View {
                     .monospacedDigit()
                     .frame(width: 34, alignment: .trailing)
             }
-            Slider(value: $settings.dimOpacity, in: AppSettings.dimOpacityRange, step: 0.01)
+            Slider(
+                value: Binding(
+                    get: { settings.dimOpacity },
+                    set: { settings.dimOpacity = ($0 * 100).rounded() / 100 }
+                ),
+                in: AppSettings.dimOpacityRange
+            )
                 .controlSize(.small)
                 .accessibilityLabel("未满部分透明度")
                 .accessibilityValue("\(percent)%")

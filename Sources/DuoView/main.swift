@@ -2,6 +2,7 @@
 // Copyright 2026 payara
 
 import AppKit
+import CoreGraphics
 import Combine
 import Dispatch
 import SwiftUI
@@ -142,8 +143,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func screenDidWake() { updateSleepReason(.screen, active: false) }
     @objc private func systemWillSleep() { updateSleepReason(.system, active: true) }
     @objc private func systemDidWake() {
+        let wasSuspended = isSuspended
         sleepReasons.remove(.system)
-        sleepReasons.remove(.screen)
+        if CGDisplayIsAsleep(CGMainDisplayID()) == 0 {
+            sleepReasons.remove(.screen)
+        }
+        guard isSuspended != wasSuspended else { return }
         applySuspensionState()
     }
     @objc private func sessionDidResign() { updateSleepReason(.session, active: true) }
@@ -236,6 +241,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let text = NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 90))
                 text.isEditable = false
                 text.drawsBackground = false
+                text.textColor = .labelColor
+                text.font = .systemFont(ofSize: NSFont.systemFontSize)
+                text.textContainerInset = NSSize(width: 12, height: 14)
                 text.string = "菜单栏电池、Wi-Fi 与音量图标，附 CPU / 内存活动条。\n\nGitHub：https://github.com/payara-wy"
                 text.alignment = .center
                 let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 110),
@@ -455,6 +463,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if isResting { return } // nothing changes during the hold
                 isResting = true
                 self.flash = DeviceFlash(symbol: symbol, amount: 1)
+                timer.fireDate = Date().addingTimeInterval(max(0, leave - t))
             } else {
                 let spring = 1 - exp(-8 * t) * cos(13 * t)
                 self.flash = DeviceFlash(symbol: symbol, amount: 1 - pow(1 - min(t / 0.25, 1), 3),

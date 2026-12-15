@@ -62,7 +62,7 @@ struct BatteryPanelView: View {
                 ForEach(heavyApps, id: \.pid) { app in
                     HStack(spacing: 10) {
                         AppIcon(pid: app.pid).accessibilityHidden(true)
-                        Text(app.name).lineLimit(1).truncationMode(.tail).help(app.name)
+                        Text(app.name).lineLimit(1).truncationMode(.tail)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 8).padding(.vertical, 2)
@@ -81,12 +81,13 @@ struct BatteryPanelView: View {
                 Spacer()
                 Image(systemName: "chevron.right").font(.caption).accessibilityHidden(true)
             }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(snapshot.battery == nil ? "打开系统电源设置" : "打开电池设置")
-        .padding(.horizontal, 8).padding(.vertical, 4)
         .padding(.top, 2)
     }
 }

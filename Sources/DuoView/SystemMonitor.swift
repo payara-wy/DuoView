@@ -82,7 +82,7 @@ final class SystemMonitor: ObservableObject {
     private var pathInfo: NetworkPathInfo?
     private var lastValidRSSI: (value: Int, uptime: TimeInterval)?
     private var latest = Snapshot()
-    private var timer: Timer?
+    private var timer: DispatchSourceTimer?
     private var isPaused = false
 
     init() {
@@ -91,15 +91,27 @@ final class SystemMonitor: ObservableObject {
         }
         startPathMonitoring()
         sampleQueue.async { [weak self] in self?.refreshOnQueue() }
-        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
-        timer.tolerance = 0.4
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        startTimer()
     }
 
     deinit {
-        timer?.invalidate()
+        timer?.cancel()
+        timer = nil
         pathMonitor.cancel()
+    }
+
+    private func startTimer() {
+        guard timer == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: sampleQueue)
+        t.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2), leeway: .milliseconds(400))
+        t.setEventHandler { [weak self] in self?.refreshOnQueue() }
+        t.resume()
+        timer = t
+    }
+
+    private func stopTimer() {
+        timer?.cancel()
+        timer = nil
     }
 
     private func startPathMonitoring() {
@@ -126,28 +138,22 @@ final class SystemMonitor: ObservableObject {
 
     func setPaused(_ paused: Bool) {
         if paused {
-            timer?.invalidate()
-            timer = nil
-            sampleQueue.async { [weak self] in
-                guard let self else { return }
-                self.isPaused = true
-                self.lastValidRSSI = nil
+            stopTimer()
+            sampleQueue.sync {
+                isPaused = true
+                lastValidRSSI = nil
             }
         } else {
-            guard timer == nil else { return }
-            sampleQueue.async { [weak self] in
-                guard let self else { return }
-                self.isPaused = false
-                self.refreshOnQueue()
+            sampleQueue.sync {
+                isPaused = false
             }
-            let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
-            timer.tolerance = 0.4
-            RunLoop.main.add(timer, forMode: .common)
-            self.timer = timer
+            refresh()
+            startTimer()
         }
     }
 
     private func refreshOnQueue() {
+        guard !isPaused else { return }
         var next = latest
         next.battery = Self.readBattery()
         next.network = readNetwork()
@@ -206,7 +212,10 @@ final class SystemMonitor: ObservableObject {
             lastValidRSSI = nil
             return .ethernet
         }
-        guard let interface = CWWiFiClient.shared().interface() else { return .off }
+        guard let interface = CWWiFiClient.shared().interface() else {
+            lastValidRSSI = nil
+            return .off
+        }
         guard interface.powerOn() else {
             lastValidRSSI = nil
             return .off

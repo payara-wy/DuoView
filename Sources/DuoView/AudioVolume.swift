@@ -12,7 +12,21 @@ struct AudioSnapshot: Equatable {
 
 /// Reads and observes the volume/mute state of the default output device on a private queue.
 final class AudioVolume {
-    var onChange: (() -> Void)?
+    private let callbackLock = NSLock()
+    private var _onChange: (() -> Void)?
+
+    var onChange: (() -> Void)? {
+        get {
+            callbackLock.lock()
+            defer { callbackLock.unlock() }
+            return _onChange
+        }
+        set {
+            callbackLock.lock()
+            _onChange = newValue
+            callbackLock.unlock()
+        }
+    }
 
     private let system = AudioObjectID(kAudioObjectSystemObject)
     private let queue = DispatchQueue(label: "DuoView.AudioVolume", qos: .utility)
@@ -25,6 +39,9 @@ final class AudioVolume {
     private var registeredMuteElements: Set<UInt32> = []
     private var registeredSystemListeners: Set<UInt32> = []
     private var listenerRetryAttempts = 0
+    private var deviceListenerRetryAttempts = 0
+    private var deviceRetryGeneration = 0
+    private var deviceListenerRetryPending = false
 
     private lazy var deviceListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
         guard let self else { return }
@@ -43,6 +60,9 @@ final class AudioVolume {
             guard let self else { return }
             self.removeDeviceListeners()
             self.observedDevice = AudioObjectID(kAudioObjectUnknown)
+            self.deviceRetryGeneration += 1
+            self.deviceListenerRetryAttempts = 0
+            self.deviceListenerRetryPending = false
             self.reconcileObservedDevice()
             self.refreshState()
         }
@@ -58,8 +78,51 @@ final class AudioVolume {
     }
 
     deinit {
-        unregisterSystemListeners()
-        removeDeviceListeners()
+        let sys = system
+        let q = queue
+        var sysRemovals: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+        if registeredSystemListeners.contains(Self.defaultDeviceAddress.mSelector) {
+            sysRemovals.append((Self.defaultDeviceAddress, deviceListener))
+        }
+        if registeredSystemListeners.contains(Self.deviceListAddress.mSelector) {
+            sysRemovals.append((Self.deviceListAddress, deviceListener))
+        }
+        if registeredSystemListeners.contains(Self.serviceRestartAddress.mSelector) {
+            sysRemovals.append((Self.serviceRestartAddress, serviceRestartListener))
+        }
+        let dev = observedDevice
+        let owned = registeredOwnedObjects
+        let stereo = registeredPreferredStereo
+        let volAddrs = registeredVolumeAddresses
+        let muteElems = registeredMuteElements
+        let devL: AudioObjectPropertyListenerBlock? = (owned || stereo) ? deviceListener : nil
+        let lvlL: AudioObjectPropertyListenerBlock? = (!volAddrs.isEmpty || !muteElems.isEmpty) ? levelListener : nil
+        guard !sysRemovals.isEmpty || dev != kAudioObjectUnknown else { return }
+        q.async {
+            for (addr, block) in sysRemovals {
+                var mutable = addr
+                AudioObjectRemovePropertyListenerBlock(sys, &mutable, q, block)
+            }
+            guard dev != kAudioObjectUnknown else { return }
+            if owned, let devL {
+                var mutable = Self.ownedObjectsAddress
+                AudioObjectRemovePropertyListenerBlock(dev, &mutable, q, devL)
+            }
+            if stereo, let devL {
+                var mutable = Self.preferredStereoAddress
+                AudioObjectRemovePropertyListenerBlock(dev, &mutable, q, devL)
+            }
+            if let lvlL {
+                for address in volAddrs {
+                    var mutable = address
+                    AudioObjectRemovePropertyListenerBlock(dev, &mutable, q, lvlL)
+                }
+                for element in muteElems {
+                    var mutable = Self.muteAddress(element)
+                    AudioObjectRemovePropertyListenerBlock(dev, &mutable, q, lvlL)
+                }
+            }
+        }
     }
 
     private func registerSystemListeners() {
@@ -81,19 +144,6 @@ final class AudioVolume {
         }
     }
 
-    private func unregisterSystemListeners() {
-        let entries: [(UInt32, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = [
-            (Self.defaultDeviceAddress.mSelector, Self.defaultDeviceAddress, deviceListener),
-            (Self.deviceListAddress.mSelector, Self.deviceListAddress, deviceListener),
-            (Self.serviceRestartAddress.mSelector, Self.serviceRestartAddress, serviceRestartListener)
-        ]
-        for (selector, address, listener) in entries where registeredSystemListeners.contains(selector) {
-            var mutable = address
-            AudioObjectRemovePropertyListenerBlock(system, &mutable, queue, listener)
-            registeredSystemListeners.remove(selector)
-        }
-    }
-
     private func scheduleListenerRetry() {
         guard listenerRetryAttempts < 5 else { return }
         let delay = min(4.0, 0.5 * pow(2.0, Double(listenerRetryAttempts)))
@@ -101,10 +151,8 @@ final class AudioVolume {
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.registerSystemListeners()
-            if self.listenerRetryAttempts == 0 {
-                self.reconcileObservedDevice()
-                self.refreshState()
-            }
+            self.reconcileObservedDevice()
+            self.refreshState()
         }
     }
 
@@ -162,7 +210,8 @@ final class AudioVolume {
         var device = AudioObjectID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioObjectID>.size)
         var address = Self.defaultDeviceAddress
-        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &device) == noErr else {
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &device) == noErr,
+              size == MemoryLayout<AudioObjectID>.size else {
             return AudioObjectID(kAudioObjectUnknown)
         }
         return device
@@ -188,17 +237,24 @@ final class AudioVolume {
         return channels
     }
 
-    private static func muteTargets(for device: AudioObjectID) -> [AudioObjectPropertyAddress] {
+    private static func muteTargetGroups(for device: AudioObjectID) -> [[AudioObjectPropertyAddress]] {
         guard device != kAudioObjectUnknown else { return [] }
+        var groups: [[AudioObjectPropertyAddress]] = []
         let main = muteAddress(kAudioObjectPropertyElementMain)
-        if hasProperty(device, main) { return [main] }
+        if hasProperty(device, main) { groups.append([main]) }
 
         let rawElements = preferredStereoElements(device) ?? [1, 2]
         var seen = Set<UInt32>()
         let uniqueElements = rawElements.filter { seen.insert($0).inserted }
-        return uniqueElements
+        let stereo = uniqueElements
             .map { muteAddress($0) }
             .filter { hasProperty(device, $0) }
+        if !stereo.isEmpty { groups.append(stereo) }
+        return groups
+    }
+
+    private static func muteTargetElements(for device: AudioObjectID) -> Set<UInt32> {
+        Set(muteTargetGroups(for: device).flatMap { $0.map(\.mElement) })
     }
 
     private static func volumeTargetGroups(for device: AudioObjectID) -> [[AudioObjectPropertyAddress]] {
@@ -264,14 +320,21 @@ final class AudioVolume {
         if device != observedDevice {
             removeDeviceListeners()
             observedDevice = device
+            deviceListenerRetryAttempts = 0
+            deviceListenerRetryPending = false
+            deviceRetryGeneration += 1
         }
         guard device != kAudioObjectUnknown else { return }
 
+        var hadFailure = false
         if !registeredOwnedObjects {
             var owned = Self.ownedObjectsAddress
-            if Self.hasProperty(device, owned),
-               AudioObjectAddPropertyListenerBlock(device, &owned, queue, deviceListener) == noErr {
-                registeredOwnedObjects = true
+            if Self.hasProperty(device, owned) {
+                if AudioObjectAddPropertyListenerBlock(device, &owned, queue, deviceListener) == noErr {
+                    registeredOwnedObjects = true
+                } else {
+                    hadFailure = true
+                }
             }
         }
 
@@ -280,6 +343,8 @@ final class AudioVolume {
             var mutable = Self.preferredStereoAddress
             if AudioObjectAddPropertyListenerBlock(device, &mutable, queue, deviceListener) == noErr {
                 registeredPreferredStereo = true
+            } else {
+                hadFailure = true
             }
         } else if !hasPreferredStereo && registeredPreferredStereo {
             var mutable = Self.preferredStereoAddress
@@ -297,10 +362,12 @@ final class AudioVolume {
             var mutable = added
             if AudioObjectAddPropertyListenerBlock(device, &mutable, queue, levelListener) == noErr {
                 registeredVolumeAddresses.append(added)
+            } else {
+                hadFailure = true
             }
         }
 
-        let desiredElements = Set(Self.muteTargets(for: device).map { $0.mElement })
+        let desiredElements = Self.muteTargetElements(for: device)
         for removed in registeredMuteElements.subtracting(desiredElements) {
             var mutable = Self.muteAddress(removed)
             AudioObjectRemovePropertyListenerBlock(device, &mutable, queue, levelListener)
@@ -310,7 +377,30 @@ final class AudioVolume {
             var mutable = Self.muteAddress(added)
             if AudioObjectAddPropertyListenerBlock(device, &mutable, queue, levelListener) == noErr {
                 registeredMuteElements.insert(added)
+            } else {
+                hadFailure = true
             }
+        }
+
+        if hadFailure {
+            scheduleDeviceListenerRetry(for: device, generation: deviceRetryGeneration)
+        } else {
+            deviceListenerRetryAttempts = 0
+            deviceListenerRetryPending = false
+        }
+    }
+
+    private func scheduleDeviceListenerRetry(for device: AudioObjectID, generation: Int) {
+        guard !deviceListenerRetryPending, deviceListenerRetryAttempts < 5 else { return }
+        let delay = min(4.0, 0.5 * pow(2.0, Double(deviceListenerRetryAttempts)))
+        deviceListenerRetryAttempts += 1
+        deviceListenerRetryPending = true
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.deviceRetryGeneration == generation,
+                  self.observedDevice == device else { return }
+            self.deviceListenerRetryPending = false
+            self.reconcileObservedDevice()
+            self.refreshState()
         }
     }
 
@@ -331,18 +421,23 @@ final class AudioVolume {
         }
 
         var muted = false
-        let targets = Self.muteTargets(for: device)
-        if !targets.isEmpty {
-            muted = true
-            for address in targets {
+        for group in Self.muteTargetGroups(for: device) {
+            var allReadable = true
+            var allMuted = true
+            for address in group {
                 var mutable = address
                 var muteValue = UInt32(0)
                 var muteSize = UInt32(MemoryLayout<UInt32>.size)
                 let status = AudioObjectGetPropertyData(device, &mutable, 0, nil, &muteSize, &muteValue)
-                if status != noErr || muteSize != MemoryLayout<UInt32>.size || muteValue == 0 {
-                    muted = false
+                guard status == noErr, muteSize == MemoryLayout<UInt32>.size else {
+                    allReadable = false
                     break
                 }
+                if muteValue == 0 { allMuted = false }
+            }
+            if allReadable {
+                muted = allMuted
+                break
             }
         }
 
@@ -355,6 +450,13 @@ final class AudioVolume {
         state = next
         stateLock.unlock()
         guard changed else { return }
-        DispatchQueue.main.async { [weak self] in self?.onChange?() }
+        DispatchQueue.main.async { [weak self] in self?.notifyChange() }
+    }
+
+    private func notifyChange() {
+        callbackLock.lock()
+        let callback = _onChange
+        callbackLock.unlock()
+        callback?()
     }
 }
