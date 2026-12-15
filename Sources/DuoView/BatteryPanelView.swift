@@ -5,9 +5,15 @@ import SwiftUI
 /// Receives a frozen snapshot at build time so the open menu never changes until the next click.
 struct BatteryPanelView: View {
     let snapshot: Snapshot
+    let onOpenBatterySettings: () -> Void
+    private let heavyApps: [EnergyMonitor.AppUsage]
     @ObservedObject var settings = AppSettings.shared
 
-    private let energy = EnergyMonitor.shared
+    init(snapshot: Snapshot, onOpenBatterySettings: @escaping () -> Void) {
+        self.snapshot = snapshot
+        self.onOpenBatterySettings = onOpenBatterySettings
+        self.heavyApps = AppSettings.shared.showHeavyApps ? EnergyMonitor.shared.heavyApps(limit: 6) : []
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -27,10 +33,15 @@ struct BatteryPanelView: View {
 
     private var powerRow: some View {
         HStack(spacing: 8) {
-            Text("电源：\(snapshot.battery?.isPluggedIn == true ? "电源适配器" : "电池")")
+            Text("电源：\(powerSourceText)")
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 5)
+    }
+
+    private var powerSourceText: String {
+        guard let battery = snapshot.battery else { return "电源适配器" }
+        return battery.isPluggedIn ? "电源适配器" : "电池"
     }
 
     private var heavyAppsSection: some View {
@@ -54,13 +65,9 @@ struct BatteryPanelView: View {
         .padding(.vertical, 8)
     }
 
-    private var heavyApps: [EnergyMonitor.AppUsage] {
-        energy.heavyApps(limit: 6)
-    }
-
     private var batterySettingsButton: some View {
         Button {
-            Battery.openBatterySettings()
+            onOpenBatterySettings()
         } label: {
             HStack(spacing: 8) {
                 Text("电池设置…")
@@ -79,10 +86,10 @@ struct BatteryPanelView: View {
 /// A small icon for a running app, drawn from its icon service.
 struct AppIcon: View {
     let pid: pid_t
-    private static let cache = NSCache<NSNumber, NSImage>()
+    private static let cache = NSCache<NSString, NSImage>()
 
     var body: some View {
-        let image = Self.cache.object(forKey: NSNumber(value: pid)) ?? Self.load(pid: pid)
+        let image = Self.load(pid: pid)
         return Group {
             if let image { Image(nsImage: image).resizable().frame(width: 18, height: 18) }
             else { RoundedRectangle(cornerRadius: 4).frame(width: 18, height: 18).foregroundStyle(.quaternary) }
@@ -91,7 +98,11 @@ struct AppIcon: View {
 
     private static func load(pid: pid_t) -> NSImage? {
         guard let app = NSRunningApplication(processIdentifier: pid) else { return nil }
-        if let icon = app.icon { cache.setObject(icon, forKey: NSNumber(value: pid)) }
-        return app.icon
+        guard let launchDate = app.launchDate else { return app.icon }
+        let key = "\(pid)-\(launchDate.timeIntervalSince1970)" as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        guard let icon = app.icon else { return nil }
+        cache.setObject(icon, forKey: key)
+        return icon
     }
 }

@@ -8,11 +8,23 @@ final class BluetoothAudio {
 
     private let system = AudioObjectID(kAudioObjectSystemObject)
     private var known: Set<AudioObjectID> = []
+    private lazy var devicesListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+        self?.devicesChanged()
+    }
 
     init() {
         known = Self.connected()
-        var devices = audioAddress(kAudioHardwarePropertyDevices)
-        AudioObjectAddPropertyListenerBlock(system, &devices, .main) { [weak self] _, _ in self?.devicesChanged() }
+        var devices = Self.devicesAddress
+        AudioObjectAddPropertyListenerBlock(system, &devices, .main, devicesListener)
+    }
+
+    deinit {
+        var devices = Self.devicesAddress
+        AudioObjectRemovePropertyListenerBlock(system, &devices, .main, devicesListener)
+    }
+
+    private static var devicesAddress: AudioObjectPropertyAddress {
+        audioAddress(kAudioHardwarePropertyDevices)
     }
 
     private func devicesChanged() {

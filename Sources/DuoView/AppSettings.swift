@@ -3,6 +3,13 @@ import Combine
 import ServiceManagement
 import SwiftUI
 
+enum VolumeDisplayStyle: String, CaseIterable, Identifiable {
+    case dots
+    case arc
+
+    var id: String { rawValue }
+}
+
 /// Persistent settings shared between the AppKit icon drawing and the SwiftUI panels.
 /// Colors are stored as hex strings; nil means "follow the menu bar" (black in light, white in dark).
 final class AppSettings: ObservableObject {
@@ -40,14 +47,14 @@ final class AppSettings: ObservableObject {
     @Published var showHeavyApps: Bool {
         didSet { defaults.set(showHeavyApps, forKey: Keys.showHeavyApps) }
     }
-    /// Whether the app starts at login.
-    @Published var launchAtLogin: Bool {
-        didSet {
-            defaults.set(launchAtLogin, forKey: Keys.launchAtLogin)
-            if launchAtLogin { try? SMAppService.mainApp.register() }
-            else { try? SMAppService.mainApp.unregister() }
-        }
+    /// How the bottom volume indicator is drawn: four discrete dots or a continuous arc.
+    @Published var volumeDisplayStyle: VolumeDisplayStyle {
+        didSet { defaults.set(volumeDisplayStyle.rawValue, forKey: Keys.volumeDisplayStyle) }
     }
+    /// Whether the app is registered to launch at login, mirrored from the system service.
+    @Published private(set) var launchAtLogin: Bool
+    /// User-visible explanation when the system refuses or requires approval.
+    @Published private(set) var launchAtLoginError: String?
 
     /// Ring colors. nil = default (battery follows charge state, the rest follow the menu bar).
     @Published var batteryColor: Color? {
@@ -86,7 +93,7 @@ final class AppSettings: ObservableObject {
         static let showMemory = "settings.showMemory"
         static let showPowerSource = "settings.showPowerSource"
         static let showHeavyApps = "settings.showHeavyApps"
-        static let launchAtLogin = "settings.launchAtLogin"
+        static let volumeDisplayStyle = "settings.volumeDisplayStyle"
         static let batteryColor = "settings.batteryColor"
         static let batteryChargingColor = "settings.batteryChargingColor"
         static let batteryPluggedInColor = "settings.batteryPluggedInColor"
@@ -106,7 +113,8 @@ final class AppSettings: ObservableObject {
         showMemory = d.object(forKey: Keys.showMemory) as? Bool ?? true
         showPowerSource = d.object(forKey: Keys.showPowerSource) as? Bool ?? true
         showHeavyApps = d.object(forKey: Keys.showHeavyApps) as? Bool ?? true
-        launchAtLogin = d.object(forKey: Keys.launchAtLogin) as? Bool ?? false
+        volumeDisplayStyle = d.string(forKey: Keys.volumeDisplayStyle)
+            .flatMap(VolumeDisplayStyle.init(rawValue:)) ?? .dots
         batteryColor = Self.color(from: d.string(forKey: Keys.batteryColor))
         batteryChargingColor = Self.color(from: d.string(forKey: Keys.batteryChargingColor))
         batteryPluggedInColor = Self.color(from: d.string(forKey: Keys.batteryPluggedInColor))
@@ -117,7 +125,50 @@ final class AppSettings: ObservableObject {
         cpuColor = Self.color(from: d.string(forKey: Keys.cpuColor))
         memoryColor = Self.color(from: d.string(forKey: Keys.memoryColor))
         // Sync with the real login item, in case the user changed it in System Settings.
-        launchAtLogin = SMAppService.mainApp.status == .enabled
+        let loginStatus = SMAppService.mainApp.status
+        launchAtLogin = loginStatus == .enabled
+        launchAtLoginError = Self.launchAtLoginMessage(for: loginStatus)
+    }
+
+    /// Re-reads the real login-item state after System Settings or app activation.
+    func refreshLaunchAtLoginStatus() {
+        let status = SMAppService.mainApp.status
+        launchAtLogin = status == .enabled
+        launchAtLoginError = Self.launchAtLoginMessage(for: status)
+    }
+
+    /// Registers or unregisters the main app as a login item without leaving a stale toggle on failure.
+    func setLaunchAtLogin(_ enabled: Bool) {
+        let service = SMAppService.mainApp
+        do {
+            if enabled {
+                if service.status != .enabled && service.status != .requiresApproval {
+                    try service.register()
+                }
+            } else if service.status == .enabled || service.status == .requiresApproval {
+                try service.unregister()
+            }
+            let status = service.status
+            launchAtLogin = status == .enabled
+            launchAtLoginError = Self.launchAtLoginMessage(for: status)
+        } catch {
+            let status = service.status
+            launchAtLogin = status == .enabled
+            launchAtLoginError = "无法更新开机自启动：\(error.localizedDescription)"
+        }
+    }
+
+    private static func launchAtLoginMessage(for status: SMAppService.Status) -> String? {
+        switch status {
+        case .enabled, .notRegistered:
+            return nil
+        case .requiresApproval:
+            return "请在“系统设置 › 通用 › 登录项”中允许 Duo View。"
+        case .notFound:
+            return "未找到 Duo View 的登录项服务。"
+        @unknown default:
+            return "无法读取开机自启动状态。"
+        }
     }
 
     /// The ring tint, honoring the user's colors. Returns nil when the default black should be used.
@@ -154,10 +205,13 @@ final class AppSettings: ObservableObject {
     // MARK: - Color <-> hex
 
     private func hex(_ color: Color?) -> String? {
-        guard let color else { return nil }
-        let c = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
+        guard let color, let c = NSColor(color).usingColorSpace(.sRGB) else { return nil }
+        func channel(_ value: CGFloat) -> Int {
+            guard value.isFinite else { return 0 }
+            return Int((min(max(value, 0), 1) * 255).rounded())
+        }
         return String(format: "%02X%02X%02X",
-                      Int(c.redComponent * 255), Int(c.greenComponent * 255), Int(c.blueComponent * 255))
+                      channel(c.redComponent), channel(c.greenComponent), channel(c.blueComponent))
     }
 
     private static func color(from hex: String?) -> Color? {

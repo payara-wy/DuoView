@@ -1,8 +1,9 @@
 import AppKit
 import Combine
+import Dispatch
 import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let monitor = SystemMonitor()
     private let meter = ActivityMeter()
     private let colorOverlay = IconColorOverlayView()
@@ -33,19 +34,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         subscription = monitor.$snapshot.sink { [weak self] snapshot in
             self?.drawIcon(snapshot)
         }
-        settingsSubscription = AppSettings.shared.objectWillChange.sink { [weak self] in
-            guard let self else { return }
-            self.drawIcon(self.monitor.snapshot)
-        }
+        settingsSubscription = AppSettings.shared.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                guard let self else { return }
+                self.meter.settingsDidChange()
+                self.drawIcon(self.monitor.snapshot)
+            }
+        EnergyMonitor.shared.start()
         meter.startLiveUpdates()
         bluetooth.onConnect = { [weak self] symbol in self?.showConnected(symbol) }
         playLaunchAnimation()
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        AppSettings.shared.refreshLaunchAtLoginStatus()
+    }
+
     // MARK: - Menus & windows
 
     private func makeBatteryMenu() -> NSMenu {
-        makeMenu(BatteryPanelView(snapshot: monitor.snapshot), width: 200)
+        let view = BatteryPanelView(snapshot: monitor.snapshot) { [weak self] in
+            self?.openBatterySettings()
+        }
+        return makeMenu(view, width: 200)
     }
 
     private func makeSettingsEntryMenu() -> NSMenu {
@@ -58,18 +70,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let about = NSMenuItem(title: "关于 Duo View", action: #selector(openAboutWindow), keyEquivalent: "")
         about.target = self
         menu.addItem(about)
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: "退出 Duo View", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.target = NSApp
+        menu.addItem(quit)
         return menu
     }
 
     @objc private func openSettingsWindow() {
+        AppSettings.shared.refreshLaunchAtLoginStatus()
         if settingsWindowController == nil {
             var view = SettingsPanelView()
             view.onPickColor = { [weak self] keyPath in self?.pickColor(keyPath) }
+            view.onResetColor = { [weak self] keyPath in self?.resetColor(keyPath) }
             let hosting = NSHostingController(rootView: view)
             let window = NSWindow(contentViewController: hosting)
             window.title = "Duo View 设置"
             window.styleMask = [.titled, .closable, .miniaturizable]
             window.isReleasedWhenClosed = false
+            window.delegate = self
             let controller = NSWindowController(window: window)
             settingsWindowController = controller
         }
@@ -83,7 +102,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.messageText = "Duo View"
         alert.informativeText = "菜单栏电池、Wi-Fi 与音量图标，附 CPU / 内存活动条。\n\n原项目：Status Trio · 作者 lingyired\nhttps://github.com/lingyired/status-trio"
         alert.alertStyle = .informational
+        NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
+    }
+
+    private func openBatterySettings() {
+        Battery.openBatterySettings()
+        statusItem.menu?.cancelTracking()
     }
 
     /// Opens the matching menu. Menu presentation goes through `statusItem.menu`, so macOS
@@ -97,6 +122,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var settingsWindowController: NSWindowController?
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              window === settingsWindowController?.window else { return }
+        stopPickingColor()
+    }
 
     private func makeMenu<Root: View>(_ root: Root, width: CGFloat) -> NSMenu {
         let hosting = NSHostingView(rootView: root)
@@ -116,11 +147,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func pickColor(_ keyPath: WritableKeyPath<AppSettings, Color?>) {
         colorKeyPath = keyPath
         let panel = NSColorPanel.shared
-        panel.color = AppSettings.shared[keyPath: keyPath]?.nsColor ?? .white
+        let settings = AppSettings.shared
+        let color = settings[keyPath: keyPath] ?? AppSettings.defaultColor(for: keyPath)
+        panel.color = color.nsColor
         panel.setTarget(self)
         panel.setAction(#selector(colorChanged(_:)))
         panel.makeKeyAndOrderFront(nil)
         panel.isContinuous = true
+    }
+
+    private func resetColor(_ keyPath: WritableKeyPath<AppSettings, Color?>) {
+        AppSettings.shared.setColor(keyPath, to: nil)
+        guard colorKeyPath == keyPath else { return }
+        colorKeyPath = nil
+        let panel = NSColorPanel.shared
+        panel.setTarget(nil)
+        panel.setAction(nil)
+        panel.color = AppSettings.defaultColor(for: keyPath).nsColor
+    }
+
+    private func stopPickingColor(hidePanel: Bool = true) {
+        colorKeyPath = nil
+        let panel = NSColorPanel.shared
+        panel.setTarget(nil)
+        panel.setAction(nil)
+        if hidePanel { panel.orderOut(nil) }
     }
 
     @objc private func colorChanged(_ sender: NSColorPanel) {

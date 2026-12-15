@@ -8,7 +8,6 @@ Run:  python3 Design/build_logo.py      (needs Google Chrome)
 """
 import math
 import pathlib
-import shutil
 import subprocess
 import tempfile
 
@@ -77,20 +76,20 @@ def png(svg, out, px, tmp):
 
 
 def main():
-    tmp = pathlib.Path(tempfile.mkdtemp())
-    for name, svg in (("mark-black", mark(BLACK)), ("mark-white", mark(WHITE)), ("app-icon", icon())):
-        (ROOT / f"duoview-{name}.svg").write_text(svg, encoding="utf-8")
-        png(svg, ROOT / f"duoview-{name}-1024.png", 1024, tmp)
-    iconset = tmp / "AppIcon.iconset"
-    iconset.mkdir()
-    for points in (16, 32, 128, 256, 512):
-        for scale in (1, 2):
-            px = points * scale
-            # Tiny sizes get a larger mark so the dots survive.
-            svg = icon(780 if px <= 32 else 700 if px <= 64 else 620)
-            png(svg, iconset / f"icon_{points}x{points}{'@2x' if scale == 2 else ''}.png", px, tmp)
-    subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(ICNS)], check=True)
-    shutil.rmtree(tmp)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp = pathlib.Path(tmp_dir)
+        for name, svg in (("mark-black", mark(BLACK)), ("mark-white", mark(WHITE)), ("app-icon", icon())):
+            (ROOT / f"duoview-{name}.svg").write_text(svg, encoding="utf-8")
+            png(svg, ROOT / f"duoview-{name}-1024.png", 1024, tmp)
+        iconset = tmp / "AppIcon.iconset"
+        iconset.mkdir()
+        for points in (16, 32, 128, 256, 512):
+            for scale in (1, 2):
+                px = points * scale
+                # Tiny sizes get a larger mark so the dots survive.
+                svg = icon(780 if px <= 32 else 700 if px <= 64 else 620)
+                png(svg, iconset / f"icon_{points}x{points}{'@2x' if scale == 2 else ''}.png", px, tmp)
+        subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(ICNS)], check=True)
 
 
 if __name__ == "__main__":

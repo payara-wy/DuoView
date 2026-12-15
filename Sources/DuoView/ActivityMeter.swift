@@ -11,6 +11,7 @@ final class ActivityMeter {
     /// Space to leave free to the right of the round icon, honoring which bars are enabled.
     static func width() -> CGFloat {
         let s = AppSettings.shared
+        guard s.showCPU || s.showMemory else { return 0 }
         var w = leading
         if s.showCPU { w += barSize.width + gap }
         if s.showMemory { w += barSize.width + gap }
@@ -51,6 +52,21 @@ final class ActivityMeter {
     func drawableMemory() -> Double { isMemoryRevealed ? memory : 0 }
 
     func startLiveUpdates() {
+        updateSamplingState()
+    }
+
+    /// Starts or stops the polling timer as the bar visibility settings change.
+    func settingsDidChange() {
+        updateSamplingState()
+    }
+
+    private func updateSamplingState() {
+        let s = AppSettings.shared
+        guard s.showCPU || s.showMemory else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
         guard timer == nil else { return }
         sample()
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.sample() }
@@ -60,9 +76,12 @@ final class ActivityMeter {
     }
 
     private func sample() {
+        let s = AppSettings.shared
         var changed = false
-        if let c = cpuLoad.read(), abs(c - cpu) >= 0.03 { cpu = c; changed = true }
-        if let m = SystemMonitor.readMemory()?.fraction, abs(m - memory) >= 0.03 { memory = m; changed = true }
+        if s.showCPU, let c = cpuLoad.read(), abs(c - cpu) >= 0.03 { cpu = c; changed = true }
+        if s.showMemory, let m = SystemMonitor.readMemory()?.fraction, abs(m - memory) >= 0.03 { memory = m; changed = true }
         if changed { onChange?() }
     }
+
+    deinit { timer?.invalidate() }
 }

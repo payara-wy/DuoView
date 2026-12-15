@@ -2,6 +2,7 @@ import Combine
 import CoreWLAN
 import Foundation
 import IOKit.ps
+import Network
 
 struct Battery: Equatable {
     var level: Double
@@ -19,10 +20,27 @@ struct Battery: Equatable {
     }
 }
 
-enum WiFi: Equatable {
+enum NetworkDisplay: Equatable {
     case off
     case disconnected
-    case connected(bars: Int)
+    /// `nil` means the interface is associated but no valid RSSI is available yet.
+    case connected(bars: Int?)
+    case hotspot
+    case ethernet
+
+    /// The original project's three-bar Wi-Fi scale.
+    static func wifiBars(forRSSI rssi: Int) -> Int {
+        switch rssi {
+        case (-70)...:
+            return 3
+        case -78 ... -71:
+            return 2
+        case -88 ... -79:
+            return 1
+        default:
+            return 0
+        }
+    }
 }
 
 struct Usage: Equatable {
@@ -33,10 +51,17 @@ struct Usage: Equatable {
 
 struct Snapshot: Equatable {
     var battery: Battery?
-    var wifi: WiFi = .disconnected
+    var network: NetworkDisplay = .disconnected
     var volume: Double?
     var isMuted = false
     var isBluetoothOutput = false
+}
+
+private struct NetworkPathInfo: Equatable, Sendable {
+    var satisfied = false
+    var wired = false
+    var wireless = false
+    var expensive = false
 }
 
 /// Polls system state every two seconds; volume changes arrive immediately.
@@ -44,11 +69,16 @@ final class SystemMonitor: ObservableObject {
     @Published private(set) var snapshot = Snapshot()
 
     private let audio = AudioVolume()
+    private let pathMonitor = NWPathMonitor()
+    private let pathQueue = DispatchQueue(label: "DuoView.NetworkPath")
+    private var pathInfo: NetworkPathInfo?
+    private var lastValidRSSI: (value: Int, date: Date)?
     private var timer: Timer?
 
     init() {
         audio.onChange = { [weak self] in self?.refreshVolume() }
         refreshVolume()
+        startPathMonitoring()
         refresh()
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
         timer.tolerance = 0.4
@@ -56,10 +86,32 @@ final class SystemMonitor: ObservableObject {
         self.timer = timer
     }
 
+    deinit {
+        timer?.invalidate()
+        pathMonitor.cancel()
+    }
+
+    private func startPathMonitoring() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let info = NetworkPathInfo(
+                satisfied: path.status == .satisfied,
+                wired: path.usesInterfaceType(.wiredEthernet),
+                wireless: path.usesInterfaceType(.wifi),
+                expensive: path.isExpensive
+            )
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pathInfo = info
+                self.refresh()
+            }
+        }
+        pathMonitor.start(queue: pathQueue)
+    }
+
     func refresh() {
         var next = snapshot
         next.battery = Self.readBattery()
-        next.wifi = Self.readWiFi()
+        next.network = readNetwork()
         next.volume = audio.level
         next.isMuted = audio.isMuted
         next.isBluetoothOutput = audio.isBluetooth
@@ -92,11 +144,38 @@ final class SystemMonitor: ObservableObject {
         return nil
     }
 
-    private static func readWiFi() -> WiFi {
-        guard let interface = CWWiFiClient.shared().interface(), interface.powerOn() else { return .off }
-        let rssi = interface.rssiValue() // 0 when not associated
-        guard rssi != 0 else { return .disconnected }
-        return .connected(bars: rssi >= -65 ? 3 : rssi >= -75 ? 2 : 1)
+    private func readNetwork() -> NetworkDisplay {
+        if let pathInfo, pathInfo.satisfied, pathInfo.wired {
+            return .ethernet
+        }
+        guard let interface = CWWiFiClient.shared().interface() else { return .off }
+        guard interface.powerOn() else {
+            lastValidRSSI = nil
+            return .off
+        }
+        guard interface.serviceActive() else {
+            lastValidRSSI = nil
+            return .disconnected
+        }
+
+        // CoreWLAN occasionally reports 0 while the interface stays associated.
+        // Reuse the last good reading briefly, as the original project does.
+        let now = Date()
+        let rawRSSI = interface.rssiValue()
+        let rssi: Int?
+        if rawRSSI < 0 {
+            lastValidRSSI = (rawRSSI, now)
+            rssi = rawRSSI
+        } else if let cached = lastValidRSSI, now.timeIntervalSince(cached.date) <= 30 {
+            rssi = cached.value
+        } else {
+            rssi = nil
+        }
+
+        if let pathInfo, pathInfo.satisfied, pathInfo.wireless, pathInfo.expensive {
+            return .hotspot
+        }
+        return .connected(bars: rssi.map(NetworkDisplay.wifiBars(forRSSI:)))
     }
 
     /// App + wired + compressed, the same parts Activity Monitor adds up for "Memory Used".

@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-/// The GUI apps that have consumed a lot of energy over the last ten minutes.
+/// The GUI apps that have used a large share of total CPU capacity over the last ten minutes.
 /// Energy impact has no public API; average CPU usage across the window is a stable proxy.
 final class EnergyMonitor {
     static let shared = EnergyMonitor()
@@ -18,56 +18,89 @@ final class EnergyMonitor {
     }
 
     private static let windowSeconds: Double = 600
+    private static let sampleInterval: TimeInterval = 15
+    private static let warmupDelay: TimeInterval = 1
     private static let threshold = 0.20
 
-    /// Per-process ticks sampled as the panel refreshes; old samples fall out of the window.
+    /// Per-process ticks recorded by the background timer; old samples fall out of the window.
     private var history: [pid_t: [Sample]] = [:]
+    private var timer: Timer?
 
-    /// Apps whose average CPU usage over the past ten minutes is at or above 20%.
+    private init() {}
+
+    /// Starts background sampling once. Call on the main thread at launch.
+    func start() {
+        guard timer == nil else { return }
+        recordSample()
+        let warmup = Timer(timeInterval: Self.warmupDelay, repeats: false) { [weak self] _ in
+            self?.recordSample()
+        }
+        RunLoop.main.add(warmup, forMode: .common)
+        let timer = Timer(timeInterval: Self.sampleInterval, repeats: true) { [weak self] _ in
+            self?.recordSample()
+        }
+        timer.tolerance = 2
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    /// GUI apps whose average CPU usage over the available history in the last ten minutes is
+    /// at least 20% of the machine's total CPU capacity, highest first.
     func heavyApps(limit: Int = 6) -> [AppUsage] {
+        guard limit > 0 else { return [] }
         let now = mach_absolute_time()
-        let cutoff = now - Self.absoluteTicks(for: Self.windowSeconds)
+        let window = Self.absoluteTicks(for: Self.windowSeconds)
+        let cutoff = now >= window ? now - window : 0
+        let coreCount = Double(max(ProcessInfo.processInfo.activeProcessorCount, 1))
 
-        var current: [pid_t: (user: UInt64, sys: UInt64)] = [:]
-        var allPids = [pid_t](repeating: 0, count: 8192)
-        let n = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &allPids, Int32(allPids.count * MemoryLayout<pid_t>.size))
-        let count = Int(n) / MemoryLayout<pid_t>.size
-        if count > 0 {
-            for i in 0..<min(count, allPids.count) where allPids[i] > 0 {
-                let pid = allPids[i]
-                var info = proc_taskinfo()
-                let r = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, Int32(MemoryLayout<proc_taskinfo>.size))
-                guard r > 0 else { continue }
-                current[pid] = (info.pti_total_user, info.pti_total_system)
-            }
-        }
-
-        // Append this sample to each process's history, then average over the window.
-        var fracs: [pid_t: Double] = [:]
-        for (pid, ticks) in current {
-            var samples = history[pid] ?? []
-            samples.append(Sample(t: now, user: ticks.user, sys: ticks.sys))
-            samples.removeAll { $0.t < cutoff }
-            history[pid] = samples.isEmpty ? nil : samples
-        }
-        for pid in history.keys where current[pid] == nil { history[pid] = nil } // process exited
-        for (pid, samples) in history {
+        var candidates: [(pid: pid_t, name: String, load: Double)] = []
+        for (pid, allSamples) in history {
+            let samples = allSamples.filter { $0.t >= cutoff }
             guard let first = samples.first, let last = samples.last, last.t > first.t else { continue }
             let dUser = last.user >= first.user ? last.user - first.user : 0
             let dSys = last.sys >= first.sys ? last.sys - first.sys : 0
             let dt = last.t - first.t
             guard dUser + dSys > 0 else { continue }
-            fracs[pid] = min(Double(dUser + dSys) / Double(dt), 1.0)
+            let load = (Double(dUser) + Double(dSys)) / Double(dt) / coreCount
+            guard load >= Self.threshold else { continue }
+            guard let name = appName(for: pid) else { continue }
+            candidates.append((pid, name, load))
         }
 
-        let ranked = fracs.filter { $0.value >= Self.threshold }
-            .sorted { $0.value > $1.value }.prefix(limit)
-        var items: [AppUsage] = []
-        for (pid, _) in ranked {
-            guard let name = appName(for: pid) else { continue }
-            items.append(AppUsage(pid: pid, name: name))
+        return candidates
+            .sorted { $0.load > $1.load }
+            .prefix(limit)
+            .map { AppUsage(pid: $0.pid, name: $0.name) }
+    }
+
+    private func recordSample() {
+        let now = mach_absolute_time()
+        let window = Self.absoluteTicks(for: Self.windowSeconds)
+        let cutoff = now >= window ? now - window : 0
+
+        var current: [pid_t: (user: UInt64, sys: UInt64)] = [:]
+        var allPids = [pid_t](repeating: 0, count: 8192)
+        let n = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &allPids, Int32(allPids.count * MemoryLayout<pid_t>.size))
+        let count = Int(max(n, 0)) / MemoryLayout<pid_t>.size
+        for i in 0..<min(count, allPids.count) where allPids[i] > 0 {
+            let pid = allPids[i]
+            var info = proc_taskinfo()
+            let r = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, Int32(MemoryLayout<proc_taskinfo>.size))
+            guard r > 0 else { continue }
+            current[pid] = (info.pti_total_user, info.pti_total_system)
         }
-        return items
+
+        for (pid, ticks) in current {
+            var samples = history[pid] ?? []
+            if let last = samples.last, ticks.user < last.user || ticks.sys < last.sys {
+                samples.removeAll(keepingCapacity: true) // PID reused or counters reset
+            }
+            samples.append(Sample(t: now, user: ticks.user, sys: ticks.sys))
+            samples.removeAll { $0.t < cutoff }
+            history[pid] = samples.isEmpty ? nil : samples
+        }
+        let exited = history.keys.filter { current[$0] == nil }
+        for pid in exited { history[pid] = nil }
     }
 
     /// Only real GUI apps count: those with a regular activation policy and a display name.

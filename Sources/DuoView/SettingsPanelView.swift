@@ -6,6 +6,8 @@ struct SettingsPanelView: View {
     @ObservedObject var settings = AppSettings.shared
     /// Set by the AppDelegate so the row can ask it to open the system color panel.
     var onPickColor: ((WritableKeyPath<AppSettings, Color?>) -> Void)?
+    /// Set by the AppDelegate so resetting a color can detach the shared color panel.
+    var onResetColor: ((WritableKeyPath<AppSettings, Color?>) -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -14,6 +16,8 @@ struct SettingsPanelView: View {
             panelContentSection
             Divider()
             barsSection
+            Divider()
+            volumeSection
             Divider()
             colorsSection
         }
@@ -42,12 +46,40 @@ struct SettingsPanelView: View {
         .padding(.horizontal, 12).padding(.vertical, 8)
     }
 
+    // MARK: - Volume style
+
+    private var volumeSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("音量指示样式").font(.headline).foregroundStyle(.secondary)
+            Picker("音量指示样式", selection: $settings.volumeDisplayStyle) {
+                Text("四个点").tag(VolumeDisplayStyle.dots)
+                Text("圆弧条").tag(VolumeDisplayStyle.arc)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            Text("选择底部显示为四个离散点还是连续圆弧条。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
     // MARK: - Launch at login
 
     private var launchSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("启动").font(.headline).foregroundStyle(.secondary)
-            toggle("开机自启动", $settings.launchAtLogin)
+            toggle("开机自启动", Binding(
+                get: { settings.launchAtLogin },
+                set: { settings.setLaunchAtLogin($0) }
+            ))
+            if let error = settings.launchAtLoginError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
     }
@@ -58,7 +90,7 @@ struct SettingsPanelView: View {
         VStack(alignment: .leading, spacing: 4) {
             Text("色彩").font(.headline).foregroundStyle(.secondary)
             colorRow("电池", keyPath: \.batteryColor)
-            colorRow("电量<=20", keyPath: \.batteryCriticalColor, indent: true)
+            colorRow("电量<=20%", keyPath: \.batteryCriticalColor, indent: true)
             colorRow("低电量模式或电量<=40%", keyPath: \.batteryLowColor, indent: true)
             colorHeader("电源适配器")
             colorRow("优化充电或仅供电", keyPath: \.batteryPluggedInColor, indent: true)
@@ -98,7 +130,11 @@ struct SettingsPanelView: View {
             Spacer()
             if settings[keyPath: keyPath] != nil {
                 Button {
-                    settings.setColor(keyPath, to: nil)
+                    if let onResetColor {
+                        onResetColor(keyPath)
+                    } else {
+                        settings.setColor(keyPath, to: nil)
+                    }
                 } label: {
                     Image(systemName: "arrow.counterclockwise").font(.caption)
                 }
