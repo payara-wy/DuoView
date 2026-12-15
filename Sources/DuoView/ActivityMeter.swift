@@ -1,33 +1,20 @@
 import AppKit
 
 /// Samples CPU and memory levels twice a second for the menu bar bars.
-/// The bars themselves are drawn into the template icon (StatusIcon), so they get recolored
-/// automatically to match the menu bar background like the rest of the icon.
+/// The bars are drawn alongside the circular icon in a single pass by `StatusIcon`.
 final class ActivityMeter {
-    struct Metrics {
-        let barWidth: CGFloat
-        let barHeight: CGFloat
-        let gap: CGFloat
-        let leading: CGFloat
-
-        init(iconSize: CGFloat) {
-            let scale = iconSize / CGFloat(AppSettings.defaultIconSize)
-            barWidth = max(3, (4 * scale).rounded())
-            barHeight = max(10, (iconSize * 0.75).rounded())
-            gap = max(2, (2 * scale).rounded())
-            leading = max(3, (4 * scale).rounded())
-        }
-    }
+    static let barSize = CGSize(width: 4, height: 16)
+    static let gap: CGFloat = 2
+    static let leading: CGFloat = 4
 
     /// Space to leave free to the right of the round icon, honoring which bars are enabled.
-    static func width(for iconSize: CGFloat = CGFloat(AppSettings.shared.iconSize)) -> CGFloat {
+    static func width() -> CGFloat {
         let s = AppSettings.shared
         guard s.showCPU || s.showMemory else { return 0 }
-        let m = Metrics(iconSize: iconSize)
-        var w = m.leading
-        if s.showCPU { w += m.barWidth }
-        if s.showCPU && s.showMemory { w += m.gap }
-        if s.showMemory { w += m.barWidth }
+        var w = leading
+        if s.showCPU { w += barSize.width }
+        if s.showCPU && s.showMemory { w += gap }
+        if s.showMemory { w += barSize.width }
         return w
     }
 

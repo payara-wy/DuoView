@@ -9,11 +9,11 @@ struct DeviceFlash {
 
 /// Ring = battery, center = network, bottom = volume (dots or arc), right = CPU/memory bars.
 ///
-/// Rendered in a single crisp pass inside `StatusIconView` with a scalable 20x20 circular grid
-/// and 1:1 pixel-aligned activity bars.
+/// Rendered in a single crisp pass inside `StatusIconView` with a 20x20 grid scaled to a fixed
+/// 22pt circular icon and 1:1 pixel-aligned activity bars.
 enum StatusIcon {
-    /// Size in the menu bar, in points. Driven by AppSettings.shared.iconSize (16...36 pt).
-    static var displaySize: CGFloat { CGFloat(AppSettings.shared.iconSize) }
+    /// Fixed size in the menu bar, in points.
+    static let displaySize: CGFloat = 22
     private static let horizontalPadding: CGFloat = 8
     /// Logical coordinate grid for the circular icon.
     private static let side: CGFloat = 20
@@ -84,16 +84,15 @@ enum StatusIcon {
             color.map { colorForBackground($0, effectiveAppearance: appearance) }
         }
 
-        let iconSize = displaySize
-        let reservedWidth = ActivityMeter.width(for: iconSize)
-        let totalWidth = iconSize + reservedWidth
+        let reservedWidth = ActivityMeter.width()
+        let totalWidth = displaySize + reservedWidth
         let originX = snapToPixel((view.bounds.width - totalWidth) / 2, in: view)
-        let originY = snapToPixel((view.bounds.height - iconSize) / 2, in: view)
+        let originY = snapToPixel((view.bounds.height - displaySize) / 2, in: view)
 
         // 1. Circular icon (battery ring, power badge, network/flash, volume) in 20 x 20 grid.
         ctx.saveGState()
         ctx.translateBy(x: originX, y: originY)
-        ctx.scaleBy(x: iconSize / side, y: iconSize / side)
+        ctx.scaleBy(x: displaySize / side, y: displaySize / side)
 
         // Isolate the battery ring + top gap cut in a transparency layer so `.clear` only cuts the ring.
         ctx.beginTransparencyLayer(auxiliaryInfo: nil)
@@ -124,37 +123,36 @@ enum StatusIcon {
         }
         ctx.restoreGState()
 
-        // 2. CPU / memory bars drawn in 1:1 pixel-aligned point space, scaled cleanly with iconSize.
+        // 2. CPU / memory bars drawn in 1:1 pixel-aligned point space.
         drawBars(cpu: cpu, memory: memory,
                  defaultInk: baseInk,
                  cpuColor: resolve(cpuColor),
                  memoryColor: resolve(memoryColor),
                  originX: originX,
-                 iconSize: iconSize,
                  in: view)
     }
 
-    private static func barGeometries(originX: CGFloat, iconSize: CGFloat, in view: NSView) -> [BarGeometry] {
+    private static func barGeometries(originX: CGFloat, in view: NSView) -> [BarGeometry] {
         let s = AppSettings.shared
-        let m = ActivityMeter.Metrics(iconSize: iconSize)
-        let barHeight = min(m.barHeight, max(8, floor(view.bounds.height - 2)))
+        let barWidth = ActivityMeter.barSize.width
+        let barHeight = min(ActivityMeter.barSize.height, max(8, floor(view.bounds.height - 2)))
         let bottom = snapToPixel((view.bounds.height - barHeight) / 2, in: view)
-        var x = originX + iconSize + m.leading
+        var x = originX + displaySize + ActivityMeter.leading
         var result: [BarGeometry] = []
         if s.showCPU {
-            result.append(BarGeometry(kind: .cpu, x: x, bottom: bottom, width: m.barWidth, height: barHeight))
-            x += m.barWidth + m.gap
+            result.append(BarGeometry(kind: .cpu, x: x, bottom: bottom, width: barWidth, height: barHeight))
+            x += barWidth + ActivityMeter.gap
         }
         if s.showMemory {
-            result.append(BarGeometry(kind: .memory, x: x, bottom: bottom, width: m.barWidth, height: barHeight))
+            result.append(BarGeometry(kind: .memory, x: x, bottom: bottom, width: barWidth, height: barHeight))
         }
         return result
     }
 
     private static func drawBars(cpu: Double, memory: Double, defaultInk: NSColor,
                                  cpuColor: NSColor?, memoryColor: NSColor?,
-                                 originX: CGFloat, iconSize: CGFloat, in view: NSView) {
-        for g in barGeometries(originX: originX, iconSize: iconSize, in: view) {
+                                 originX: CGFloat, in view: NSView) {
+        for g in barGeometries(originX: originX, in: view) {
             let level: Double
             let fillInk: NSColor
             switch g.kind {
@@ -322,7 +320,8 @@ enum StatusIcon {
         let config = NSImage.SymbolConfiguration(pointSize: 20, weight: .semibold)
             .applying(.init(hierarchicalColor: ink))
         guard let symbol = NSImage(systemSymbolName: "personalhotspot", accessibilityDescription: nil)?
-            .withSymbolConfiguration(config) else {
+            .withSymbolConfiguration(config),
+            symbol.size.width > 0, symbol.size.height > 0 else {
             drawWiFi(.connected(bars: nil), ink: ink, launch: launch)
             return
         }
@@ -364,7 +363,8 @@ enum StatusIcon {
         let config = NSImage.SymbolConfiguration(pointSize: 20, weight: .semibold)
             .applying(.init(hierarchicalColor: .systemBlue))
         guard let symbol = NSImage(systemSymbolName: flash.symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(config) else { return }
+            .withSymbolConfiguration(config),
+            symbol.size.width > 0, symbol.size.height > 0 else { return }
         let scale = min(11.5 / symbol.size.width, 9.5 / symbol.size.height) * flash.scale
         let size = NSSize(width: symbol.size.width * scale, height: symbol.size.height * scale)
         symbol.draw(in: NSRect(x: center.x - size.width / 2, y: 8.9 - size.height / 2,
@@ -486,6 +486,11 @@ final class StatusIconView: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
         needsDisplay = true
     }
 

@@ -15,8 +15,6 @@ struct SettingsPanelView: View {
             Divider()
             panelContentSection
             Divider()
-            iconSizeSection
-            Divider()
             barsSection
             Divider()
             volumeSection
@@ -33,41 +31,6 @@ struct SettingsPanelView: View {
             Text("弹窗内容").font(.headline).foregroundStyle(.secondary)
             toggle("电源方式", $settings.showPowerSource)
             toggle("大量能耗 App", $settings.showHeavyApps)
-        }
-        .padding(.horizontal, 12).padding(.vertical, 8)
-    }
-
-    // MARK: - Icon size
-
-    private var iconSizeSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("图标大小").font(.headline).foregroundStyle(.secondary)
-                Spacer()
-                if settings.iconSize != AppSettings.defaultIconSize {
-                    Button {
-                        settings.iconSize = AppSettings.defaultIconSize
-                    } label: {
-                        Image(systemName: "arrow.counterclockwise").font(.caption)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                    .help("恢复默认")
-                }
-                Text("\(Int(settings.iconSize)) pt")
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 40, alignment: .trailing)
-            }
-            Slider(
-                value: Binding(
-                    get: { settings.iconSize },
-                    set: { settings.iconSize = AppSettings.clampedIconSize($0) }
-                ),
-                in: AppSettings.iconSizeRange,
-                step: 1
-            )
-            .controlSize(.small)
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
     }

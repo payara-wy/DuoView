@@ -24,6 +24,7 @@ final class EnergyMonitor {
 
     /// Per-process ticks recorded by the background timer; old samples fall out of the window.
     private var history: [pid_t: [Sample]] = [:]
+    private let sampleQueue = DispatchQueue(label: "DuoView.EnergyMonitor", qos: .utility)
     private var timer: Timer?
 
     private init() {}
@@ -74,10 +75,16 @@ final class EnergyMonitor {
     }
 
     private func recordSample() {
-        let now = mach_absolute_time()
-        let window = Self.absoluteTicks(for: Self.windowSeconds)
-        let cutoff = now >= window ? now - window : 0
+        sampleQueue.async { [weak self] in
+            let sample = Self.collectProcessTicks()
+            DispatchQueue.main.async {
+                self?.mergeSample(now: sample.now, current: sample.ticks)
+            }
+        }
+    }
 
+    private static func collectProcessTicks() -> (now: UInt64, ticks: [pid_t: (user: UInt64, sys: UInt64)]) {
+        let now = mach_absolute_time()
         var current: [pid_t: (user: UInt64, sys: UInt64)] = [:]
         var allPids = [pid_t](repeating: 0, count: 8192)
         let n = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &allPids, Int32(allPids.count * MemoryLayout<pid_t>.size))
@@ -89,7 +96,12 @@ final class EnergyMonitor {
             guard r > 0 else { continue }
             current[pid] = (info.pti_total_user, info.pti_total_system)
         }
+        return (now, current)
+    }
 
+    private func mergeSample(now: UInt64, current: [pid_t: (user: UInt64, sys: UInt64)]) {
+        let window = Self.absoluteTicks(for: Self.windowSeconds)
+        let cutoff = now >= window ? now - window : 0
         for (pid, ticks) in current {
             var samples = history[pid] ?? []
             if let last = samples.last, ticks.user < last.user || ticks.sys < last.sys {
@@ -111,10 +123,15 @@ final class EnergyMonitor {
         return name
     }
 
-    private static func absoluteTicks(for seconds: Double) -> UInt64 {
+    private static let timebase: mach_timebase_info_data_t = {
         var info = mach_timebase_info_data_t()
         mach_timebase_info(&info)
-        return UInt64(seconds * 1e9 * Double(info.denom) / Double(info.numer))
+        return info
+    }()
+
+    private static func absoluteTicks(for seconds: Double) -> UInt64 {
+        guard timebase.numer > 0 else { return 0 }
+        return UInt64(seconds * 1e9 * Double(timebase.denom) / Double(timebase.numer))
     }
 }
 

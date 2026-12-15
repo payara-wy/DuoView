@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let iconView = StatusIconView()
     private let bluetooth = BluetoothAudio()
     private var flashTimer: Timer?
+    private var launchTimer: Timer?
     private var flash: DeviceFlash?
     private var launch: LaunchAnimation?
     private var statusItem: NSStatusItem!
@@ -188,6 +189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         drawIcon(monitor.snapshot)
         // Starts a moment later, once macOS has put the icon in its place.
         let start = ProcessInfo.processInfo.systemUptime + 0.3
+        launchTimer?.invalidate()
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
             guard let self else { return timer.invalidate() }
             let t = ProcessInfo.processInfo.systemUptime - start
@@ -195,9 +197,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if t >= LaunchAnimation.cpuBarStart { self.meter.revealCPU() }
             if t >= LaunchAnimation.memoryBarStart { self.meter.revealMemory() }
             self.drawIcon(self.monitor.snapshot)
-            if self.launch == nil { timer.invalidate() }
+            if self.launch == nil {
+                timer.invalidate()
+                self.launchTimer = nil
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
+        launchTimer = timer
     }
 
     private func drawIcon(_ snapshot: Snapshot) {

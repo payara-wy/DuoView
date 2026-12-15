@@ -136,7 +136,7 @@ final class SystemMonitor: ObservableObject {
                   d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
                   let current = d[kIOPSCurrentCapacityKey] as? Int,
                   let max = d[kIOPSMaxCapacityKey] as? Int, max > 0 else { continue }
-            return Battery(level: Double(current) / Double(max),
+            return Battery(level: min(Swift.max(Double(current) / Double(max), 0), 1),
                            isCharging: d[kIOPSIsChargingKey] as? Bool ?? false,
                            isPluggedIn: d[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue,
                            isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled)
@@ -190,8 +190,8 @@ final class SystemMonitor: ObservableObject {
             }
         }
         guard result == KERN_SUCCESS else { return nil }
-        let pages = Double(stats.internal_page_count) - Double(stats.purgeable_count)
-            + Double(stats.wire_count) + Double(stats.compressor_page_count)
+        let pages = max(0, Double(stats.internal_page_count) - Double(stats.purgeable_count)
+            + Double(stats.wire_count) + Double(stats.compressor_page_count))
         return Usage(used: pages * Double(getpagesize()), total: Double(ProcessInfo.processInfo.physicalMemory))
     }
 }
