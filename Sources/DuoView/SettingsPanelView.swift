@@ -113,6 +113,8 @@ struct SettingsPanelView: View {
             colorRow("蓝牙音量", keyPath: \.bluetoothVolumeColor, indent: true)
             colorRow("CPU", keyPath: \.cpuColor)
             colorRow("内存", keyPath: \.memoryColor)
+            dimOpacityControl
+                .padding(.top, 8)
             Text("注：未自定义时跟随菜单栏；自定义颜色按所选颜色显示，深色模式下低对比颜色可能不易辨认。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -120,6 +122,36 @@ struct SettingsPanelView: View {
                 .padding(.top, 6)
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    private var dimOpacityControl: some View {
+        let percent = Int((settings.dimOpacity * 100).rounded())
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text("未满部分透明度")
+                Spacer()
+                if !settings.isDefaultDimOpacity {
+                    Button {
+                        settings.resetDimOpacity()
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise").font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("恢复默认（28%）")
+                    .accessibilityLabel("恢复未满部分默认透明度")
+                }
+                Text("\(percent)%")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .frame(width: 34, alignment: .trailing)
+            }
+            Slider(value: $settings.dimOpacity, in: AppSettings.dimOpacityRange, step: 0.01)
+                .controlSize(.small)
+                .accessibilityLabel("未满部分透明度")
+                .accessibilityValue("\(percent)%")
+        }
     }
 
     private func toggle(_ title: String, _ value: Binding<Bool>) -> some View {

@@ -273,7 +273,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         flash: flash, launch: launch,
                         cpu: bars.cpu.level, memory: bars.memory.level,
                         cpuVisible: bars.cpu.isVisible, memoryVisible: bars.memory.isVisible,
-                        cpuColor: s.cpuColor?.nsColor, memoryColor: s.memoryColor?.nsColor)
+                        cpuColor: s.cpuColor?.nsColor, memoryColor: s.memoryColor?.nsColor,
+                        dimOpacity: CGFloat(s.dimOpacity),
+                        volumeDisplayStyle: s.volumeDisplayStyle)
         let summary = StatusIcon.accessibilitySummary(snapshot: snapshot, cpu: meter.cpu,
                                                        memory: meter.memory, settings: s)
         if lastAccessibilitySummary != summary {

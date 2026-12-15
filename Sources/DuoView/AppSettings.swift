@@ -25,6 +25,14 @@ final class AppSettings: ObservableObject {
     static let defaultCriticalColor = Color(red: 255 / 255, green: 59 / 255, blue: 48 / 255)
     static let defaultBluetoothVolumeColor = Color(red: 0 / 255, green: 122 / 255, blue: 255 / 255)
 
+    static let defaultDimOpacity: Double = 0.28
+    static let dimOpacityRange: ClosedRange<Double> = 0.0 ... 0.80
+
+    static func clampedDimOpacity(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultDimOpacity }
+        return min(max(value, dimOpacityRange.lowerBound), dimOpacityRange.upperBound)
+    }
+
     /// What a color row shows and what "恢复默认" returns to.
     static func defaultColor(for keyPath: WritableKeyPath<AppSettings, Color?>) -> Color {
         switch keyPath {
@@ -53,6 +61,27 @@ final class AppSettings: ObservableObject {
     /// How the bottom volume indicator is drawn: four discrete dots or a continuous arc.
     @Published var volumeDisplayStyle: VolumeDisplayStyle {
         didSet { defaults.set(volumeDisplayStyle.rawValue, forKey: Keys.volumeDisplayStyle) }
+    }
+    /// Opacity for unfilled/inactive gray parts (0.0...0.80, default 0.28).
+    @Published var dimOpacity: Double {
+        didSet {
+            let clamped = Self.clampedDimOpacity(dimOpacity)
+            if clamped != dimOpacity {
+                dimOpacity = clamped
+                return
+            }
+            if abs(oldValue - clamped) >= 0.0001 {
+                defaults.set(clamped, forKey: Keys.dimOpacity)
+            }
+        }
+    }
+
+    var isDefaultDimOpacity: Bool {
+        abs(dimOpacity - Self.defaultDimOpacity) < 0.005
+    }
+
+    func resetDimOpacity() {
+        dimOpacity = Self.defaultDimOpacity
     }
     /// Whether the app is registered to launch at login, mirrored from the system service.
     @Published private(set) var launchAtLogin: Bool
@@ -97,6 +126,7 @@ final class AppSettings: ObservableObject {
         static let showPowerSource = "settings.showPowerSource"
         static let showHeavyApps = "settings.showHeavyApps"
         static let volumeDisplayStyle = "settings.volumeDisplayStyle"
+        static let dimOpacity = "settings.dimOpacity"
         static let batteryColor = "settings.batteryColor"
         static let batteryChargingColor = "settings.batteryChargingColor"
         static let batteryPluggedInColor = "settings.batteryPluggedInColor"
@@ -118,6 +148,8 @@ final class AppSettings: ObservableObject {
         showHeavyApps = d.object(forKey: Keys.showHeavyApps) as? Bool ?? true
         volumeDisplayStyle = d.string(forKey: Keys.volumeDisplayStyle)
             .flatMap(VolumeDisplayStyle.init(rawValue:)) ?? .dots
+        dimOpacity = (d.object(forKey: Keys.dimOpacity) as? Double)
+            .map(Self.clampedDimOpacity) ?? Self.defaultDimOpacity
         batteryColor = Self.color(from: d.string(forKey: Keys.batteryColor))
         batteryChargingColor = Self.color(from: d.string(forKey: Keys.batteryChargingColor))
         batteryPluggedInColor = Self.color(from: d.string(forKey: Keys.batteryPluggedInColor))

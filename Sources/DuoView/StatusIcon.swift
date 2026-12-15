@@ -26,7 +26,7 @@ enum StatusIcon {
     private static let side: CGFloat = 20
     private static let center = NSPoint(x: 10, y: 10)
     private static let radius: CGFloat = 8.7
-    private static let dim: CGFloat = 0.28
+    static let defaultDim: CGFloat = 0.28
     private static let volumeArcStartAngle: CGFloat = 238.18
     private static let volumeArcEndAngle: CGFloat = 300.88
     private static let volumeArcLineWidth: CGFloat = 1.65
@@ -83,10 +83,12 @@ enum StatusIcon {
                      cpu: Double = 0, memory: Double = 0,
                      cpuVisible: Bool = true, memoryVisible: Bool = true,
                      cpuColor: NSColor? = nil, memoryColor: NSColor? = nil,
+                     dimOpacity: CGFloat = defaultDim,
                      in view: NSView) {
         guard !view.bounds.isEmpty, let ctx = NSGraphicsContext.current?.cgContext else { return }
         let appearance = view.effectiveAppearance
         let baseInk = defaultInk(for: appearance)
+        let dim = dimOpacity.isFinite ? min(max(dimOpacity, 0), 1) : Self.defaultDim
         func resolve(_ color: NSColor?) -> NSColor? {
             color.map { colorForBackground($0, effectiveAppearance: appearance) }
         }
@@ -103,7 +105,8 @@ enum StatusIcon {
 
         // Isolate the battery ring + top gap cut in a transparency layer so `.clear` only cuts the ring.
         ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-        drawBattery(snapshot.battery, trackInk: baseInk, fillInk: resolve(tint) ?? baseInk, launch: launch)
+        drawBattery(snapshot.battery, trackInk: baseInk, fillInk: resolve(tint) ?? baseInk,
+                    dim: dim, launch: launch)
         if let battery = snapshot.battery, (launch?.power ?? 1) > 0 {
             cutTopGap(halfGap(powerGapWidth(battery), amount: launch?.power ?? 1))
         }
@@ -115,15 +118,16 @@ enum StatusIcon {
             ctx.saveGState()
             ctx.setAlpha(1 - flash.amount)
             ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-            drawNetwork(snapshot.network, ink: baseInk, launch: launch)
+            drawNetwork(snapshot.network, ink: baseInk, dim: dim, launch: launch)
             ctx.endTransparencyLayer()
             ctx.restoreGState()
         } else {
-            drawNetwork(snapshot.network, ink: baseInk, launch: launch)
+            drawNetwork(snapshot.network, ink: baseInk, dim: dim, launch: launch)
         }
 
         drawVolume(snapshot.isMuted ? 0 : snapshot.volume ?? 0, isMuted: snapshot.isMuted,
-                   trackInk: baseInk, activeInk: resolve(volumeTint) ?? baseInk, launch: launch)
+                   trackInk: baseInk, activeInk: resolve(volumeTint) ?? baseInk,
+                   dim: dim, launch: launch)
 
         if let flash {
             drawDevice(flash)
@@ -136,6 +140,7 @@ enum StatusIcon {
                  defaultInk: baseInk,
                  cpuColor: resolve(cpuColor),
                  memoryColor: resolve(memoryColor),
+                 dim: dim,
                  originX: originX,
                  in: view)
     }
@@ -161,7 +166,7 @@ enum StatusIcon {
                                  cpuVisible: Bool, memoryVisible: Bool,
                                  defaultInk: NSColor,
                                  cpuColor: NSColor?, memoryColor: NSColor?,
-                                 originX: CGFloat, in view: NSView) {
+                                 dim: CGFloat, originX: CGFloat, in view: NSView) {
         for g in barGeometries(originX: originX, in: view) {
             let visible: Bool
             let level: Double
@@ -190,7 +195,7 @@ enum StatusIcon {
             let radius = trackRect.width / 2
             let capsule = NSBezierPath(roundedRect: trackRect, xRadius: radius, yRadius: radius)
 
-            if clamped < 1 {
+            if dim > 0, clamped < 1 {
                 defaultInk.withAlphaComponent(dim).setFill()
                 capsule.fill()
             }
@@ -223,10 +228,11 @@ enum StatusIcon {
         path.stroke()
     }
 
-    private static func drawBattery(_ battery: Battery?, trackInk: NSColor, fillInk: NSColor, launch: LaunchAnimation?) {
+    private static func drawBattery(_ battery: Battery?, trackInk: NSColor, fillInk: NSColor,
+                                    dim: CGFloat, launch: LaunchAnimation?) {
         let trackFraction = launch?.track ?? 1
         let levelFraction = CGFloat(battery?.level ?? 1) * (launch?.level ?? 1)
-        if levelFraction < trackFraction - 0.001 {
+        if dim > 0, levelFraction < trackFraction - 0.001 {
             ring(trackFraction, trackInk.withAlphaComponent(dim))
         }
         ring(levelFraction, fillInk) // no battery: a full ring
@@ -292,18 +298,18 @@ enum StatusIcon {
         }
     }
 
-    private static func drawNetwork(_ network: NetworkDisplay, ink: NSColor, launch: LaunchAnimation?) {
+    private static func drawNetwork(_ network: NetworkDisplay, ink: NSColor, dim: CGFloat, launch: LaunchAnimation?) {
         switch network {
         case .ethernet:
             drawEthernet(ink: ink)
         case .hotspot:
-            drawHotspot(ink: ink, launch: launch)
+            drawHotspot(ink: ink, dim: dim, launch: launch)
         case .off, .disconnected, .connected:
-            drawWiFi(network, ink: ink, launch: launch)
+            drawWiFi(network, ink: ink, dim: dim, launch: launch)
         }
     }
 
-    private static func drawWiFi(_ network: NetworkDisplay, ink: NSColor, launch: LaunchAnimation?) {
+    private static func drawWiFi(_ network: NetworkDisplay, ink: NSColor, dim: CGFloat, launch: LaunchAnimation?) {
         let bars: Int?
         switch network {
         case .connected(let count):
@@ -318,13 +324,19 @@ enum StatusIcon {
             guard let bars else { return ink }
             return bars >= bar ? ink : ink.withAlphaComponent(dim)
         }
+        func isVisible(_ bar: Int) -> Bool {
+            guard let bars else { return true }
+            return bars >= bar || dim > 0
+        }
 
-        let dot = 1.15 * (launch?.wifi(1) ?? 1)
-        color(1).setFill()
-        NSBezierPath(ovalIn: NSRect(x: apex.x - dot, y: apex.y - dot, width: 2 * dot, height: 2 * dot)).fill()
+        if isVisible(1) {
+            let dot = 1.15 * (launch?.wifi(1) ?? 1)
+            color(1).setFill()
+            NSBezierPath(ovalIn: NSRect(x: apex.x - dot, y: apex.y - dot, width: 2 * dot, height: 2 * dot)).fill()
+        }
         for (bar, r) in [(2, CGFloat(3.3)), (3, CGFloat(6.0))] {
             let amount = launch?.wifi(bar) ?? 1
-            guard amount > 0 else { continue }
+            guard amount > 0, isVisible(bar) else { continue }
             let arc = NSBezierPath()
             arc.appendArc(withCenter: apex, radius: r * (0.5 + 0.5 * amount),
                           startAngle: 90 - 45 * min(amount, 1), endAngle: 90 + 45 * min(amount, 1))
@@ -344,13 +356,13 @@ enum StatusIcon {
         }
     }
 
-    private static func drawHotspot(ink: NSColor, launch: LaunchAnimation?) {
+    private static func drawHotspot(ink: NSColor, dim: CGFloat, launch: LaunchAnimation?) {
         let config = NSImage.SymbolConfiguration(pointSize: 20, weight: .semibold)
             .applying(.init(hierarchicalColor: ink))
         guard let symbol = NSImage(systemSymbolName: "personalhotspot", accessibilityDescription: nil)?
             .withSymbolConfiguration(config),
             symbol.size.width > 0, symbol.size.height > 0 else {
-            drawWiFi(.connected(bars: nil), ink: ink, launch: launch)
+            drawWiFi(.connected(bars: nil), ink: ink, dim: dim, launch: launch)
             return
         }
         let scale = min(10.5 / symbol.size.width, 9.2 / symbol.size.height)
@@ -412,21 +424,22 @@ enum StatusIcon {
 
     private static func drawVolume(_ level: Double, isMuted: Bool,
                                    trackInk: NSColor, activeInk: NSColor,
-                                   launch: LaunchAnimation?) {
+                                   dim: CGFloat, launch: LaunchAnimation?) {
         switch AppSettings.shared.volumeDisplayStyle {
         case .dots:
-            drawVolumeDots(level: level, isMuted: isMuted, trackInk: trackInk, activeInk: activeInk, launch: launch)
+            drawVolumeDots(level: level, isMuted: isMuted, trackInk: trackInk, activeInk: activeInk, dim: dim, launch: launch)
         case .arc:
-            drawVolumeArc(level: level, isMuted: isMuted, trackInk: trackInk, activeInk: activeInk, launch: launch)
+            drawVolumeArc(level: level, isMuted: isMuted, trackInk: trackInk, activeInk: activeInk, dim: dim, launch: launch)
         }
     }
 
     private static func drawVolumeDots(level: Double, isMuted: Bool,
                                        trackInk: NSColor, activeInk: NSColor,
-                                       launch: LaunchAnimation?) {
+                                       dim: CGFloat, launch: LaunchAnimation?) {
         let activeCount = volumeSteps(level: level, isMuted: isMuted)
         for i in 0..<4 {
             let isActive = i < activeCount
+            if !isActive && dim <= 0 { continue }
             let angle = (237 + CGFloat(i) * 22) * .pi / 180
             let p = NSPoint(x: center.x + radius * cos(angle), y: center.y + radius * sin(angle))
             let paint = isActive ? activeInk : trackInk.withAlphaComponent(dim)
@@ -438,12 +451,12 @@ enum StatusIcon {
 
     private static func drawVolumeArc(level: Double, isMuted: Bool,
                                       trackInk: NSColor, activeInk: NSColor,
-                                      launch: LaunchAnimation?) {
+                                      dim: CGFloat, launch: LaunchAnimation?) {
         let launchAmount = min(max(launch?.volume(0) ?? 1, 0), 1)
         let clamped = level.isFinite ? min(max(level, 0), 1) : 0
         let progress = isMuted ? 0 : clamped
 
-        if progress * Double(launchAmount) < 0.999 && launchAmount > 0 {
+        if dim > 0, progress * Double(launchAmount) < 0.999, launchAmount > 0 {
             let track = NSBezierPath()
             track.appendArc(withCenter: center, radius: radius,
                             startAngle: volumeArcStartAngle, endAngle: volumeArcEndAngle,
@@ -538,6 +551,8 @@ final class StatusIconView: NSView {
     private var memoryVisible = false
     private var cpuColor: NSColor?
     private var memoryColor: NSColor?
+    private var dimOpacity: CGFloat = StatusIcon.defaultDim
+    private var volumeDisplayStyle: VolumeDisplayStyle = .dots
     private var hasDrawn = false
 
     override var isOpaque: Bool { false }
@@ -546,12 +561,15 @@ final class StatusIconView: NSView {
                 flash: DeviceFlash?, launch: LaunchAnimation?,
                 cpu: Double = 0, memory: Double = 0,
                 cpuVisible: Bool = true, memoryVisible: Bool = true,
-                cpuColor: NSColor? = nil, memoryColor: NSColor? = nil) {
+                cpuColor: NSColor? = nil, memoryColor: NSColor? = nil,
+                dimOpacity: CGFloat = StatusIcon.defaultDim,
+                volumeDisplayStyle: VolumeDisplayStyle = .dots) {
         let changed = !hasDrawn || self.snapshot != snapshot || self.tint != tint ||
             self.volumeTint != volumeTint || self.flash != flash || self.launch != launch ||
             self.cpu != cpu || self.memory != memory || self.cpuVisible != cpuVisible ||
             self.memoryVisible != memoryVisible || self.cpuColor != cpuColor ||
-            self.memoryColor != memoryColor
+            self.memoryColor != memoryColor || self.dimOpacity != dimOpacity ||
+            self.volumeDisplayStyle != volumeDisplayStyle
         self.snapshot = snapshot
         self.tint = tint
         self.volumeTint = volumeTint
@@ -563,6 +581,8 @@ final class StatusIconView: NSView {
         self.memoryVisible = memoryVisible
         self.cpuColor = cpuColor
         self.memoryColor = memoryColor
+        self.dimOpacity = dimOpacity
+        self.volumeDisplayStyle = volumeDisplayStyle
         hasDrawn = true
         if changed || bounds.isEmpty { needsDisplay = true }
     }
@@ -573,6 +593,7 @@ final class StatusIconView: NSView {
                         cpu: cpu, memory: memory,
                         cpuVisible: cpuVisible, memoryVisible: memoryVisible,
                         cpuColor: cpuColor, memoryColor: memoryColor,
+                        dimOpacity: dimOpacity,
                         in: self)
     }
 
