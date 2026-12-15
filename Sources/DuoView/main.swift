@@ -208,7 +208,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func makeBatteryMenu() -> NSMenu {
         let view = BatteryPanelView(snapshot: monitor.snapshot)
         let menu = makeMenu(view, width: 200)
-        menu.addItem(.separator())
         let settings = NSMenuItem(title: monitor.snapshot.battery == nil ? "系统电源设置…" : "电池设置…",
                                   action: #selector(openBatterySettings), keyEquivalent: "")
         settings.target = self
