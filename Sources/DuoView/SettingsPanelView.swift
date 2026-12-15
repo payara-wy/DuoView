@@ -81,12 +81,12 @@ struct SettingsPanelView: View {
                 get: { settings.launchAtLogin },
                 set: { settings.setLaunchAtLogin($0) }
             ))
-            if let error = settings.launchAtLoginError {
-                Text(error)
+            if let notice = settings.launchAtLoginNotice {
+                Text(notice.message)
                     .font(.caption)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
-                if settings.launchAtLoginError?.contains("系统设置") == true {
+                if notice.canOpenSystemSettings {
                     Button("打开登录项设置") {
                         AppSettings.openLoginItemsSettings()
                     }

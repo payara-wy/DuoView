@@ -95,9 +95,11 @@ final class SystemMonitor: ObservableObject {
     private let sampleQueue = DispatchQueue(label: "DuoView.SystemMonitor", qos: .utility)
     private let audio = AudioVolume()
     private let pathMonitor = NWPathMonitor()
+    private let physicalPathMonitor = NWPathMonitor(prohibitedInterfaceTypes: [.other])
     private let pathQueue = DispatchQueue(label: "DuoView.NetworkPath")
     private let wifiBridge = WiFiEventBridge()
     private var pathInfo: NetworkPathInfo?
+    private var physicalPathInfo: NetworkPathInfo?
     private var lastValidRSSI: (value: Int, uptime: TimeInterval)?
     private var latest = Snapshot()
     private var timer: DispatchSourceTimer?
@@ -121,18 +123,17 @@ final class SystemMonitor: ObservableObject {
     }
 
     deinit {
+        stop()
+    }
+
+    /// Called on the main thread during termination; also safe to call multiple times.
+    func stop() {
         timer?.cancel()
         timer = nil
-        if let source = powerSourceRunLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            powerSourceRunLoopSource = nil
-        }
-        if let lowPowerObserver {
-            NotificationCenter.default.removeObserver(lowPowerObserver)
-            self.lowPowerObserver = nil
-        }
+        stopBatteryMonitoring()
         stopWiFiMonitoring()
         pathMonitor.cancel()
+        physicalPathMonitor.cancel()
     }
 
     /// Low-frequency fallback for cases where an event was missed.
@@ -166,6 +167,25 @@ final class SystemMonitor: ObservableObject {
             queue: nil
         ) { [weak self] _ in
             self?.sampleQueue.async { [weak self] in self?.refreshBatteryOnQueue() }
+        }
+    }
+
+    private func stopBatteryMonitoring() {
+        if let source = powerSourceRunLoopSource {
+            powerSourceRunLoopSource = nil
+            let cleanup = {
+                CFRunLoopSourceInvalidate(source)
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            }
+            if Thread.isMainThread {
+                cleanup()
+            } else {
+                DispatchQueue.main.sync(execute: cleanup)
+            }
+        }
+        if let observer = lowPowerObserver {
+            lowPowerObserver = nil
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 
@@ -204,7 +224,22 @@ final class SystemMonitor: ObservableObject {
                 self.refreshNetworkOnQueue()
             }
         }
+        physicalPathMonitor.pathUpdateHandler = { [weak self] path in
+            let info = NetworkPathInfo(
+                satisfied: path.status == .satisfied,
+                wired: path.usesInterfaceType(.wiredEthernet),
+                wireless: path.usesInterfaceType(.wifi),
+                expensive: path.isExpensive
+            )
+            guard let self else { return }
+            self.sampleQueue.async { [weak self] in
+                guard let self else { return }
+                self.physicalPathInfo = info
+                self.refreshNetworkOnQueue()
+            }
+        }
         pathMonitor.start(queue: pathQueue)
+        physicalPathMonitor.start(queue: pathQueue)
     }
 
     func refresh() {
@@ -294,9 +329,16 @@ final class SystemMonitor: ObservableObject {
     }
 
     private func readNetwork() -> NetworkDisplay {
-        if let pathInfo, pathInfo.satisfied, pathInfo.wired {
-            lastValidRSSI = nil
-            return .ethernet
+        let effectivePath = physicalPathInfo ?? pathInfo
+        if let p = effectivePath, p.satisfied {
+            if p.expensive && (p.wired || p.wireless) {
+                lastValidRSSI = nil
+                return .hotspot
+            }
+            if p.wired {
+                lastValidRSSI = nil
+                return .ethernet
+            }
         }
         guard let interface = CWWiFiClient.shared().interface() else {
             lastValidRSSI = nil
@@ -328,7 +370,7 @@ final class SystemMonitor: ObservableObject {
             rssi = nil
         }
 
-        if let pathInfo, pathInfo.satisfied, pathInfo.wireless, pathInfo.expensive {
+        if let effectivePath, effectivePath.satisfied, effectivePath.wireless, effectivePath.expensive {
             return .hotspot
         }
         return .connected(bars: rssi.map(NetworkDisplay.wifiBars(forRSSI:)))

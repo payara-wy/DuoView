@@ -23,6 +23,8 @@ final class EnergyMonitor {
         let owner: ProcessKey
         let user: UInt64
         let sys: UInt64
+        /// Wall-clock second of the sample before this one; zero when unknown.
+        let previousWallSec: UInt64
     }
 
     private struct CollectedSample {
@@ -78,10 +80,10 @@ final class EnergyMonitor {
     }()
 
     private static let windowSeconds: Double = 600
-    private static let minimumObservationSeconds: Double = 60
-    private static let sampleInterval: TimeInterval = 15
+    private static let minimumObservationSeconds: Double = 20
+    private static let sampleInterval: TimeInterval = 5
     private static let warmupDelay: TimeInterval = 1
-    private static let threshold = 0.20
+    private static let singleCoreThreshold: Double = 0.80
     private static let taskInfoSize = Int32(MemoryLayout<proc_taskinfo>.size)
     private static let bsdInfoSize = Int32(MemoryLayout<proc_bsdinfo>.size)
 
@@ -102,6 +104,8 @@ final class EnergyMonitor {
     private var isCollecting = false
     private var latestSampleID = 0
     private var appliedSampleID = 0
+    /// Wall-clock second of the previous completed sample; used to detect processes born inside the sample window.
+    private var lastSampleWallSec: UInt64 = 0
 
     private init() {}
 
@@ -135,6 +139,12 @@ final class EnergyMonitor {
         isCollecting = false
         history.removeAll()
         retiredDeltas.removeAll()
+        lastSampleWallSec = 0
+        sampleQueue.async { [weak self] in
+            self?.ownerCache.removeAll()
+            self?.lastRegularKeys.removeAll()
+            self?.bundlePrefixCache.removeAll()
+        }
     }
 
     /// Pauses sampling while keeping history, e.g. while the screen is asleep.
@@ -156,7 +166,7 @@ final class EnergyMonitor {
     }
 
     /// GUI apps whose average CPU usage over the available history in the last ten minutes is
-    /// at least 20% of the machine's total CPU capacity, highest first.
+    /// at least 0.8 of one CPU core, highest first.
     func heavyApps(limit: Int = 6) -> [AppUsage] {
         guard limit > 0 else { return [] }
         let nowCPU = mach_absolute_time()
@@ -164,7 +174,6 @@ final class EnergyMonitor {
         let cutoff = Self.cutoff(windowNow: nowWindow)
         let minObservation = Self.clockTicks(for: Self.minimumObservationSeconds)
         let maxWindowTicks = Self.clockTicks(for: Self.windowSeconds)
-        let coreCount = Double(max(ProcessInfo.processInfo.activeProcessorCount, 1))
         pruneRetired(before: cutoff)
 
         // Aggregate CPU ticks by the owning GUI application, using the overall observed span
@@ -200,10 +209,10 @@ final class EnergyMonitor {
             let endCPU = max(aggregate.maxEnd, nowCPU)
             let span = min(endCPU > aggregate.minStart ? endCPU - aggregate.minStart : 0, maxWindowTicks)
             guard span >= minObservation else { continue }
-            let load = Double(aggregate.cpuTicks) / Double(span) / coreCount
-            guard load >= Self.threshold else { continue }
+            let singleCoreLoad = Double(aggregate.cpuTicks) / Double(span)
+            guard singleCoreLoad >= Self.singleCoreThreshold else { continue }
             guard let name = appName(for: ownerKey) else { continue }
-            candidates.append((ownerKey, name, load))
+            candidates.append((ownerKey, name, singleCoreLoad))
         }
 
         return candidates
@@ -319,16 +328,14 @@ final class EnergyMonitor {
                 }
             }
 
-            if let fn = Self.responsiblePID {
-                let responsible = fn(pid)
-                if responsible > 0, let responsibleKey = keyOf[responsible],
-                   regularSet.contains(responsible) {
-                    ownerCache[key] = .owned(responsibleKey)
-                    return responsibleKey
-                }
+            // 1. The process itself is a regular GUI app.
+            if regularSet.contains(pid) {
+                ownerCache[key] = .owned(key)
+                return key
             }
 
-            var current = pid
+            // 2. Nearest GUI ancestor in the ppid chain.
+            var current = ppidOf[pid] ?? 0
             var hops = 0
             while current > 1 && hops < 16 {
                 if regularSet.contains(current), let ownerKey = keyOf[current] {
@@ -339,13 +346,24 @@ final class EnergyMonitor {
                 current = parent
                 hops += 1
             }
-            // Safari/WebKit and other launchd-hosted helpers are not descendants
-            // of the GUI app, but their executable still lives inside its bundle.
+
+            // 3. launchd/XPC-hosted helpers such as Safari WebContent.
+            if let fn = Self.responsiblePID {
+                let responsible = fn(pid)
+                if responsible > 0, let responsibleKey = keyOf[responsible],
+                   regularSet.contains(responsible) {
+                    ownerCache[key] = .owned(responsibleKey)
+                    return responsibleKey
+                }
+            }
+
+            // 4. Bundle path fallback, only when unambiguous across same-bundle instances.
             if proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count)) > 0 {
                 let path = String(cString: pathBuffer)
-                if let match = regularApps.first(where: { app in
+                let matches = regularApps.filter { app in
                     app.bundlePrefixes.contains { path.hasPrefix($0) }
-                }), let ownerKey = keyOf[match.pid] {
+                }
+                if matches.count == 1, let ownerKey = keyOf[matches[0].pid] {
                     ownerCache[key] = .owned(ownerKey)
                     return ownerKey
                 }
@@ -369,6 +387,8 @@ final class EnergyMonitor {
     private func mergeSample(cpuNow: UInt64, windowNow: UInt64,
                              current: [ProcessKey: (owner: ProcessKey, user: UInt64, sys: UInt64)]) {
         let cutoff = Self.cutoff(windowNow: windowNow)
+        let previousWallSec = lastSampleWallSec
+        lastSampleWallSec = UInt64(Date().timeIntervalSince1970)
         for (key, ticks) in current {
             var samples = history[key] ?? []
             samples.removeAll { $0.windowTimestamp < cutoff }
@@ -376,7 +396,8 @@ final class EnergyMonitor {
                 samples.removeAll(keepingCapacity: true)
             }
             samples.append(Sample(cpuTimestamp: cpuNow, windowTimestamp: windowNow,
-                                  owner: ticks.owner, user: ticks.user, sys: ticks.sys))
+                                  owner: ticks.owner, user: ticks.user, sys: ticks.sys,
+                                  previousWallSec: previousWallSec))
             history[key] = samples.isEmpty ? nil : samples
         }
 
@@ -400,6 +421,18 @@ final class EnergyMonitor {
                                                cpuTicks: ticks)
                             )
                         }
+                    }
+                } else if samples.count == 1, let sample = samples.first,
+                          sample.previousWallSec > 0, key.startSec >= sample.previousWallSec {
+                    // Born and exited within a single sample interval: attribute its total ticks.
+                    let ticks = sample.user &+ sample.sys
+                    if ticks > 0, cpuNow > sample.cpuTimestamp {
+                        retiredDeltas[sample.owner, default: []].append(
+                            RetiredSegment(startCPU: sample.cpuTimestamp,
+                                           endCPU: cpuNow,
+                                           windowTimestamp: sample.windowTimestamp,
+                                           cpuTicks: ticks)
+                        )
                     }
                 }
             }

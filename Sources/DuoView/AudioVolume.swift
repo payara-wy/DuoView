@@ -63,7 +63,7 @@ final class AudioVolume {
             self.deviceRetryGeneration += 1
             self.deviceListenerRetryAttempts = 0
             self.deviceListenerRetryPending = false
-            self.reconcileObservedDevice()
+            self.reconcileObservedDevice(retryIfUnknown: true)
             self.refreshState()
         }
     }
@@ -72,7 +72,7 @@ final class AudioVolume {
         queue.async { [weak self] in
             guard let self else { return }
             self.registerSystemListeners()
-            self.reconcileObservedDevice()
+            self.reconcileObservedDevice(retryIfUnknown: true)
             self.refreshState()
         }
     }
@@ -315,7 +315,7 @@ final class AudioVolume {
         registeredMuteElements.removeAll()
     }
 
-    private func reconcileObservedDevice() {
+    private func reconcileObservedDevice(retryIfUnknown: Bool = false) {
         let device = currentDevice
         if device != observedDevice {
             removeDeviceListeners()
@@ -324,7 +324,12 @@ final class AudioVolume {
             deviceListenerRetryPending = false
             deviceRetryGeneration += 1
         }
-        guard device != kAudioObjectUnknown else { return }
+        guard device != kAudioObjectUnknown else {
+            if retryIfUnknown {
+                scheduleDeviceListenerRetry(for: device, generation: deviceRetryGeneration)
+            }
+            return
+        }
 
         var hadFailure = false
         if !registeredOwnedObjects {
@@ -399,7 +404,7 @@ final class AudioVolume {
             guard let self, self.deviceRetryGeneration == generation,
                   self.observedDevice == device else { return }
             self.deviceListenerRetryPending = false
-            self.reconcileObservedDevice()
+            self.reconcileObservedDevice(retryIfUnknown: true)
             self.refreshState()
         }
     }

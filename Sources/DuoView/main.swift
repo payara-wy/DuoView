@@ -136,6 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        ensureAwakeOnInteraction()
         AppSettings.shared.refreshLaunchAtLoginStatus()
     }
 
@@ -147,8 +148,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         sleepReasons.remove(.system)
         if CGDisplayIsAsleep(CGMainDisplayID()) == 0 {
             sleepReasons.remove(.screen)
+        } else {
+            recheckScreenWake(after: 1.5)
+            recheckScreenWake(after: 4.0)
         }
-        guard isSuspended != wasSuspended else { return }
+        if isSuspended != wasSuspended { applySuspensionState() }
+    }
+
+    private func recheckScreenWake(after delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.sleepReasons.contains(.screen),
+                  CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
+            self.updateSleepReason(.screen, active: false)
+        }
+    }
+
+    private func ensureAwakeOnInteraction() {
+        guard isSuspended, CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
+        sleepReasons.remove(.system)
+        sleepReasons.remove(.screen)
         applySuspensionState()
     }
     @objc private func sessionDidResign() { updateSleepReason(.session, active: true) }
@@ -168,6 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         meter.setPaused(isSuspended)
         monitor.setPaused(isSuspended)
         EnergyMonitor.shared.setPaused(isSuspended)
+        bluetooth.setPaused(isSuspended)
     }
 
     private func cancelAnimationsForSleep() {
@@ -187,10 +206,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: - Menus & windows
 
     private func makeBatteryMenu() -> NSMenu {
-        let view = BatteryPanelView(snapshot: monitor.snapshot) { [weak self] in
-            self?.openBatterySettings()
-        }
-        return makeMenu(view, width: 200)
+        let view = BatteryPanelView(snapshot: monitor.snapshot)
+        let menu = makeMenu(view, width: 200)
+        menu.addItem(.separator())
+        let settings = NSMenuItem(title: monitor.snapshot.battery == nil ? "系统电源设置…" : "电池设置…",
+                                  action: #selector(openBatterySettings), keyEquivalent: "")
+        settings.target = self
+        menu.addItem(settings)
+        return menu
     }
 
     private func makeSettingsEntryMenu() -> NSMenu {
@@ -241,10 +264,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let text = NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 90))
                 text.isEditable = false
                 text.drawsBackground = false
-                text.textColor = .labelColor
-                text.font = .systemFont(ofSize: NSFont.systemFontSize)
                 text.textContainerInset = NSSize(width: 12, height: 14)
-                text.string = "菜单栏电池、Wi-Fi 与音量图标，附 CPU / 内存活动条。\n\nGitHub：https://github.com/payara-wy"
+                let attr = NSMutableAttributedString(
+                    string: "菜单栏电池、Wi-Fi 与音量图标，附 CPU / 内存活动条。\n\nGitHub：https://github.com/payara-wy",
+                    attributes: [.font: NSFont.systemFont(ofSize: NSFont.systemFontSize),
+                                 .foregroundColor: NSColor.labelColor]
+                )
+                let range = (attr.string as NSString).range(of: "https://github.com/payara-wy")
+                if let url = URL(string: "https://github.com/payara-wy") {
+                    attr.addAttribute(.link, value: url, range: range)
+                }
+                text.textStorage?.setAttributedString(attr)
                 text.alignment = .center
                 let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 110),
                                       styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -260,7 +290,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func openBatterySettings() {
+    @objc private func openBatterySettings() {
         Battery.openBatterySettings(hasBattery: monitor.snapshot.battery != nil)
         statusItem.menu?.cancelTracking()
     }
@@ -269,6 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// positions it like any system menu bar menu — never flush against the screen edge.
     @objc private func handleClick() {
         guard statusItem.button != nil else { return }
+        ensureAwakeOnInteraction()
         let event = NSApp.currentEvent
         let isCurrentButtonEvent = event?.window === statusItem.button?.window
         let isRight = isCurrentButtonEvent && (
@@ -397,15 +428,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let tint = s.batteryTint(snapshot.battery)
         let volumeTint: NSColor? = snapshot.isBluetoothOutput
-            ? s.bluetoothVolumeColor?.nsColor ?? AppSettings.defaultBluetoothVolumeColor.nsColor
-            : s.volumeColor?.nsColor
+            ? s.nsColor(for: \.bluetoothVolumeColor) ?? AppSettings.defaultBluetoothVolumeNSColor
+            : s.nsColor(for: \.volumeColor)
         let bars = meter.displayState()
         iconView.update(snapshot: snapshot, tint: tint, volumeTint: volumeTint,
                         flash: flash, launch: launch,
                         cpu: bars.cpu.level, memory: bars.memory.level,
                         cpuVisible: bars.cpu.isVisible, memoryVisible: bars.memory.isVisible,
                         showCPU: s.showCPU, showMemory: s.showMemory,
-                        cpuColor: s.cpuColor?.nsColor, memoryColor: s.memoryColor?.nsColor,
+                        cpuColor: s.nsColor(for: \.cpuColor), memoryColor: s.nsColor(for: \.memoryColor),
                         dimOpacity: CGFloat(s.dimOpacity),
                         volumeDisplayStyle: s.volumeDisplayStyle)
         let summary = StatusIcon.accessibilitySummary(snapshot: snapshot, cpu: meter.cpu,
@@ -417,6 +448,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        monitor.stop()
         stopPickingColor(hidePanel: false)
         flashTimer?.cancel()
         flashTimer = nil

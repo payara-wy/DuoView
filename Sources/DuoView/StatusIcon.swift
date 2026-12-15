@@ -66,7 +66,8 @@ enum StatusIcon {
 
     /// Custom colors are drawn strictly as chosen; only normalize the color space.
     static func colorForBackground(_ color: NSColor, effectiveAppearance: NSAppearance) -> NSColor {
-        color.usingColorSpace(.sRGB) ?? defaultInk(for: effectiveAppearance)
+        if color.colorSpace == .sRGB { return color }
+        return color.usingColorSpace(.sRGB) ?? defaultInk(for: effectiveAppearance)
     }
 
     private static func cachedSymbol(named name: String,
@@ -134,17 +135,13 @@ enum StatusIcon {
             ctx.scaleBy(x: displaySize / side, y: displaySize / side)
 
             let needsTopCut = snapshot.battery != nil && (launch?.power ?? 1) > 0
-            if needsTopCut {
-                ctx.beginTransparencyLayer(in: CGRect(x: 0, y: 0, width: side, height: side), auxiliaryInfo: nil)
-            }
+            ctx.beginTransparencyLayer(in: CGRect(x: 0, y: 0, width: side, height: side), auxiliaryInfo: nil)
             drawBattery(snapshot.battery, trackInk: baseInk, fillInk: resolve(tint) ?? baseInk,
                         dim: dim, launch: launch)
             if needsTopCut, let battery = snapshot.battery {
                 cutTopGap(halfGap(powerGapWidth(battery), amount: launch?.power ?? 1))
             }
-            if needsTopCut {
-                ctx.endTransparencyLayer()
-            }
+            ctx.endTransparencyLayer()
 
             drawPower(snapshot.battery, ink: baseInk, amount: launch?.power ?? 1)
 
@@ -161,9 +158,11 @@ enum StatusIcon {
                 drawNetwork(snapshot.network, ink: baseInk, dim: dim, launch: launch)
             }
 
-            drawVolume(snapshot.isMuted ? 0 : snapshot.volume ?? 0, isMuted: snapshot.isMuted,
+            ctx.beginTransparencyLayer(in: CGRect(x: 0, y: 0, width: side, height: side), auxiliaryInfo: nil)
+            drawVolume(snapshot.isMuted ? 0 : snapshot.volume, isMuted: snapshot.isMuted,
                        trackInk: baseInk, activeInk: resolve(volumeTint) ?? baseInk,
                        dim: dim, launch: launch, style: volumeDisplayStyle)
+            ctx.endTransparencyLayer()
 
             if let flash {
                 drawDevice(flash)
@@ -280,28 +279,23 @@ enum StatusIcon {
         path.stroke()
     }
 
-    private static func ringTrack(from fraction: CGFloat, to endFraction: CGFloat, _ color: NSColor) {
-        guard endFraction > fraction else { return }
-        let start: CGFloat = 212, sweep: CGFloat = 244
-        let path = NSBezierPath()
-        path.appendArc(withCenter: center, radius: radius,
-                       startAngle: start - sweep * fraction,
-                       endAngle: start - sweep * endFraction,
-                       clockwise: true)
-        path.lineWidth = 1.9
-        path.lineCapStyle = .butt
-        color.setStroke()
-        path.stroke()
-    }
-
     private static func drawBattery(_ battery: Battery?, trackInk: NSColor, fillInk: NSColor,
                                     dim: CGFloat, launch: LaunchAnimation?) {
         let trackFraction = launch?.track ?? 1
         let levelFraction = CGFloat(battery?.level ?? 1) * (launch?.level ?? 1)
-        if dim > 0, levelFraction < trackFraction - 0.001 {
-            ringTrack(from: levelFraction, to: trackFraction, trackInk.withAlphaComponent(dim))
+        if dim > 0, trackFraction > 0 {
+            ring(trackFraction, trackInk.withAlphaComponent(dim))
         }
-        ring(levelFraction, fillInk) // no battery: a full ring
+        if levelFraction > 0 {
+            guard let ctx = NSGraphicsContext.current?.cgContext else {
+                ring(levelFraction, fillInk)
+                return
+            }
+            ctx.saveGState()
+            ctx.setBlendMode(.copy)
+            ring(levelFraction, fillInk)
+            ctx.restoreGState()
+        }
     }
 
     /// The bolt/plug (on power) or the percentage number (on battery) that opens the top gap.
@@ -389,6 +383,7 @@ enum StatusIcon {
     }
 
     private static func drawWiFi(_ network: NetworkDisplay, ink: NSColor, dim: CGFloat, launch: LaunchAnimation?) {
+        let trackDim = (network == .off || network == .disconnected) ? max(dim, 0.22) : dim
         let bars: Int?
         switch network {
         case .connected(let count):
@@ -401,11 +396,11 @@ enum StatusIcon {
         let apex = NSPoint(x: 10, y: 6.7)
         func color(_ bar: Int) -> NSColor {
             guard let bars else { return ink }
-            return bars >= bar ? ink : ink.withAlphaComponent(dim)
+            return bars >= bar ? ink : ink.withAlphaComponent(trackDim)
         }
         func isVisible(_ bar: Int) -> Bool {
             guard let bars else { return true }
-            return bars >= bar || dim > 0
+            return bars >= bar || trackDim > 0
         }
 
         if isVisible(1) {
@@ -500,9 +495,10 @@ enum StatusIcon {
                     from: .zero, operation: .sourceOver, fraction: flash.amount)
     }
 
-    private static func volumeSteps(level: Double, isMuted: Bool) -> Int {
+    private static func volumeSteps(level: Double?, isMuted: Bool) -> Int {
         if isMuted { return 0 }
-        let clamped = level.isFinite ? min(max(level, 0), 1) : 0
+        guard let level, level.isFinite else { return 0 }
+        let clamped = min(max(level, 0), 1)
         if clamped == 0 { return 0 }
         if clamped <= 0.25 { return 1 }
         if clamped <= 0.50 { return 2 }
@@ -510,7 +506,7 @@ enum StatusIcon {
         return 4
     }
 
-    private static func drawVolume(_ level: Double, isMuted: Bool,
+    private static func drawVolume(_ level: Double?, isMuted: Bool,
                                    trackInk: NSColor, activeInk: NSColor,
                                    dim: CGFloat, launch: LaunchAnimation?,
                                    style: VolumeDisplayStyle) {
@@ -522,9 +518,20 @@ enum StatusIcon {
         }
     }
 
-    private static func drawVolumeDots(level: Double, isMuted: Bool,
+    private static func drawVolumeDots(level: Double?, isMuted: Bool,
                                        trackInk: NSColor, activeInk: NSColor,
                                        dim: CGFloat, launch: LaunchAnimation?) {
+        if !isMuted, level == nil {
+            // Fixed-level output: show four half-lit dots rather than the muted/zero state.
+            for i in 0..<4 {
+                let angle = (237 + CGFloat(i) * 22) * .pi / 180
+                let p = NSPoint(x: center.x + radius * cos(angle), y: center.y + radius * sin(angle))
+                trackInk.withAlphaComponent(0.5 * (launch?.volume(i) ?? 1)).setFill()
+                let r = 1.1 * (launch?.volume(i) ?? 1)
+                NSBezierPath(ovalIn: NSRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r)).fill()
+            }
+            return
+        }
         let activeCount = volumeSteps(level: level, isMuted: isMuted)
         for i in 0..<4 {
             let isActive = i < activeCount
@@ -538,22 +545,33 @@ enum StatusIcon {
         }
     }
 
-    private static func drawVolumeArc(level: Double, isMuted: Bool,
+    private static func drawVolumeArc(level: Double?, isMuted: Bool,
                                       trackInk: NSColor, activeInk: NSColor,
                                       dim: CGFloat, launch: LaunchAnimation?) {
         let launchAmount = min(max(launch?.volume(0) ?? 1, 0), 1)
-        let clamped = level.isFinite ? min(max(level, 0), 1) : 0
+        if !isMuted, level == nil {
+            let fixed = NSBezierPath()
+            fixed.appendArc(withCenter: center, radius: radius,
+                            startAngle: volumeArcStartAngle, endAngle: volumeArcEndAngle,
+                            clockwise: false)
+            fixed.lineWidth = volumeArcLineWidth
+            fixed.lineCapStyle = .round
+            trackInk.withAlphaComponent(0.5 * launchAmount).setStroke()
+            fixed.stroke()
+            return
+        }
+        let clamped = level?.isFinite == true ? min(max(level!, 0), 1) : 0
         let progress = isMuted ? 0 : clamped
 
         let sweep = volumeArcEndAngle - volumeArcStartAngle
         let fillEnd = volumeArcStartAngle + sweep * CGFloat(progress) * launchAmount
-        if dim > 0, progress * Double(launchAmount) < 0.999, launchAmount > 0 {
+        if dim > 0, launchAmount > 0 {
             let track = NSBezierPath()
             track.appendArc(withCenter: center, radius: radius,
-                            startAngle: fillEnd, endAngle: volumeArcEndAngle,
+                            startAngle: volumeArcStartAngle, endAngle: volumeArcEndAngle,
                             clockwise: false)
             track.lineWidth = volumeArcLineWidth
-            track.lineCapStyle = .butt
+            track.lineCapStyle = .round
             trackInk.withAlphaComponent(dim * launchAmount).setStroke()
             track.stroke()
         }
@@ -566,8 +584,16 @@ enum StatusIcon {
                        clockwise: false)
         fill.lineWidth = volumeArcLineWidth
         fill.lineCapStyle = .round
-        activeInk.setStroke()
-        fill.stroke()
+        if let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.saveGState()
+            ctx.setBlendMode(.copy)
+            activeInk.setStroke()
+            fill.stroke()
+            ctx.restoreGState()
+        } else {
+            activeInk.setStroke()
+            fill.stroke()
+        }
     }
 
     private static func grow(around point: NSPoint, by scale: CGFloat) {
@@ -615,6 +641,8 @@ enum StatusIcon {
             } else {
                 parts.append("音量 \(percent)%")
             }
+        } else if !snapshot.isMuted {
+            parts.append("音量不可调")
         }
         if settings.showCPU {
             let percent = Int((min(max(cpu.isFinite ? cpu : 0, 0), 1) * 100).rounded())

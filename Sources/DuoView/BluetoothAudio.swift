@@ -33,6 +33,7 @@ final class BluetoothAudio {
     private var knownInitGeneration = 0
     private var suppressConnectUntil: DispatchTime?
     private var hasSuppressionBaseline = false
+    private var isPaused = false
     private lazy var devicesListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
         self?.queue.async { [weak self] in self?.devicesChanged() }
     }
@@ -155,8 +156,21 @@ final class BluetoothAudio {
         audioAddress(kAudioHardwarePropertyServiceRestarted, kAudioObjectPropertyScopeGlobal)
     }
 
+    func setPaused(_ paused: Bool) {
+        queue.async { [weak self] in
+            guard let self, self.isPaused != paused else { return }
+            self.isPaused = paused
+            if !paused {
+                self.hasInitializedKnown = false
+                self.hasSuppressionBaseline = false
+                self.suppressConnectUntil = .now() + .seconds(5)
+                self.startKnownInitialization()
+            }
+        }
+    }
+
     private func devicesChanged() {
-        guard let current = connected() else { return }
+        guard !isPaused, let current = connected() else { return }
         let currentKeys = Set(current.keys)
         if let deadline = suppressConnectUntil {
             if DispatchTime.now() < deadline {

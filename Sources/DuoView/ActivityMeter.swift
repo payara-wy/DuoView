@@ -32,6 +32,7 @@ final class ActivityMeter {
     private var sampleMemory = true
     private var generation: UInt64 = 0
     private var queueGeneration: UInt64 = 0
+    private var forceNextCPUUpdate = false
     private(set) var cpu = 0.0
     private(set) var memory = 0.0
     private var isCPURevealed = true
@@ -96,8 +97,13 @@ final class ActivityMeter {
         isPaused = paused
         if paused {
             stopTimer()
+            if cpu != 0 {
+                cpu = 0
+                onChange?()
+            }
             updateSamplingState()
         } else {
+            forceNextCPUUpdate = true
             updateSamplingState()
         }
     }
@@ -113,14 +119,16 @@ final class ActivityMeter {
         let showMemory = s.showMemory
         let currentGeneration = generation
         let shouldSample = (showCPU || showMemory) && !isPaused
+        let paused = isPaused
         if !shouldSample {
             stopTimer()
         }
-        sampleQueue.sync {
-            queueGeneration = currentGeneration
-            sampleCPU = showCPU
-            sampleMemory = showMemory
-            if !showCPU || isPaused { cpuLoad.reset() }
+        sampleQueue.async { [weak self] in
+            guard let self else { return }
+            self.queueGeneration = currentGeneration
+            self.sampleCPU = showCPU
+            self.sampleMemory = showMemory
+            if !showCPU || paused { self.cpuLoad.reset() }
         }
         guard shouldSample else { return }
         if timer == nil {
@@ -140,8 +148,10 @@ final class ActivityMeter {
             guard let self, !self.isPaused, gen == self.generation else { return }
             let s = AppSettings.shared
             var changed = false
-            if s.showCPU, let c = cpuValue, c != self.cpu,
-               (abs(c - self.cpu) >= 0.03 || c == 0 || c == 1) {
+            if s.showCPU, let c = cpuValue,
+               (self.forceNextCPUUpdate || (c != self.cpu &&
+                   (abs(c - self.cpu) >= 0.03 || c == 0 || c == 1))) {
+                self.forceNextCPUUpdate = false
                 self.cpu = c
                 changed = true
             }

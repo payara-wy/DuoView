@@ -8,15 +8,13 @@ import SwiftUI
 /// Receives a frozen snapshot at build time so the open menu never changes until the next click.
 struct BatteryPanelView: View {
     let snapshot: Snapshot
-    let onOpenBatterySettings: () -> Void
     private let heavyApps: [EnergyMonitor.AppUsage]
     private let showPowerSource: Bool
     private let showHeavyApps: Bool
 
-    init(snapshot: Snapshot, onOpenBatterySettings: @escaping () -> Void) {
+    init(snapshot: Snapshot) {
         let settings = AppSettings.shared
         self.snapshot = snapshot
-        self.onOpenBatterySettings = onOpenBatterySettings
         self.showPowerSource = settings.showPowerSource
         self.showHeavyApps = settings.showHeavyApps
         self.heavyApps = settings.showHeavyApps ? EnergyMonitor.shared.heavyApps(limit: 6) : []
@@ -32,7 +30,6 @@ struct BatteryPanelView: View {
                 heavyAppsSection
                 Divider()
             }
-            batterySettingsButton
         }
         .padding(.bottom, 2)
         .frame(width: 200)
@@ -70,25 +67,6 @@ struct BatteryPanelView: View {
             }
         }
         .padding(.vertical, 8)
-    }
-
-    private var batterySettingsButton: some View {
-        Button {
-            onOpenBatterySettings()
-        } label: {
-            HStack(spacing: 8) {
-                Text(snapshot.battery == nil ? "系统电源设置…" : "电池设置…")
-                Spacer()
-                Image(systemName: "chevron.right").font(.caption).accessibilityHidden(true)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(snapshot.battery == nil ? "打开系统电源设置" : "打开电池设置")
-        .padding(.top, 2)
     }
 }
 

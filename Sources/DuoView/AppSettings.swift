@@ -25,6 +25,12 @@ final class AppSettings: ObservableObject {
     static let defaultCriticalColor = Color(red: 255 / 255, green: 59 / 255, blue: 48 / 255)
     static let defaultBluetoothVolumeColor = Color(red: 0 / 255, green: 122 / 255, blue: 255 / 255)
 
+    static let defaultChargingNSColor = NSColor(srgbRed: 1, green: 149.0 / 255.0, blue: 0, alpha: 1)
+    static let defaultPluggedInNSColor = NSColor(srgbRed: 0, green: 249.0 / 255.0, blue: 0, alpha: 1)
+    static let defaultLowNSColor = NSColor(srgbRed: 1, green: 141.0 / 255.0, blue: 40.0 / 255.0, alpha: 1)
+    static let defaultCriticalNSColor = NSColor(srgbRed: 1, green: 59.0 / 255.0, blue: 48.0 / 255.0, alpha: 1)
+    static let defaultBluetoothVolumeNSColor = NSColor(srgbRed: 0, green: 122.0 / 255.0, blue: 1, alpha: 1)
+
     static let defaultDimOpacity: Double = 0.28
     static let dimOpacityRange: ClosedRange<Double> = 0.0 ... 0.80
 
@@ -101,7 +107,11 @@ final class AppSettings: ObservableObject {
     /// Whether the app is registered to launch at login, mirrored from the system service.
     @Published private(set) var launchAtLogin: Bool
     /// User-visible explanation when the system refuses or requires approval.
-    @Published private(set) var launchAtLoginError: String?
+    struct LaunchAtLoginNotice: Equatable {
+        let message: String
+        let canOpenSystemSettings: Bool
+    }
+    @Published private(set) var launchAtLoginNotice: LaunchAtLoginNotice?
 
     /// Ring colors. nil = default (battery follows charge state, the rest follow the menu bar).
     @Published var batteryColor: Color? {
@@ -157,6 +167,7 @@ final class AppSettings: ObservableObject {
     private var lastPersistedDimOpacity: Double
     private var lastPersistedHex: [String: String] = [:]
     private var isApplyingStoredColor = false
+    private var nsColorCache: [String: NSColor] = [:]
 
     private init() {
         let d = defaults
@@ -187,16 +198,27 @@ final class AppSettings: ObservableObject {
         // Sync with the real login item, in case the user changed it in System Settings.
         let loginStatus = SMAppService.mainApp.status
         launchAtLogin = Self.isRegistered(loginStatus)
-        launchAtLoginError = Self.launchAtLoginMessage(for: loginStatus)
+        launchAtLoginNotice = Self.launchAtLoginNotice(for: loginStatus, isUserAction: false)
+        nsColorCache = [
+            Keys.batteryColor: batteryColor?.nsColor,
+            Keys.batteryChargingColor: batteryChargingColor?.nsColor,
+            Keys.batteryPluggedInColor: batteryPluggedInColor?.nsColor,
+            Keys.batteryLowColor: batteryLowColor?.nsColor,
+            Keys.batteryCriticalColor: batteryCriticalColor?.nsColor,
+            Keys.volumeColor: volumeColor?.nsColor,
+            Keys.bluetoothVolumeColor: bluetoothVolumeColor?.nsColor,
+            Keys.cpuColor: cpuColor?.nsColor,
+            Keys.memoryColor: memoryColor?.nsColor
+        ].compactMapValues { $0 }
     }
 
     /// Re-reads the real login-item state after System Settings or app activation.
     func refreshLaunchAtLoginStatus() {
         let status = SMAppService.mainApp.status
         let enabled = Self.isRegistered(status)
-        let message = Self.launchAtLoginMessage(for: status)
+        let notice = Self.launchAtLoginNotice(for: status, isUserAction: false)
         if launchAtLogin != enabled { launchAtLogin = enabled }
-        if launchAtLoginError != message { launchAtLoginError = message }
+        if launchAtLoginNotice != notice { launchAtLoginNotice = notice }
     }
 
     /// Registers or unregisters the main app as a login item without leaving a stale toggle on failure.
@@ -212,33 +234,50 @@ final class AppSettings: ObservableObject {
             }
             let status = service.status
             launchAtLogin = Self.isRegistered(status)
-            launchAtLoginError = Self.launchAtLoginMessage(for: status)
+            launchAtLoginNotice = Self.launchAtLoginNotice(for: status, isUserAction: true)
         } catch {
             let status = service.status
             launchAtLogin = Self.isRegistered(status)
             let nsError = error as NSError
             if nsError.domain == "SMAppServiceErrorDomain" && nsError.code == 1 {
                 if enabled {
-                    launchAtLoginError = "系统拒绝了开机自启动请求，请确认应用位于“应用程序”目录，并在“系统设置 › 通用 › 登录项”中允许 Duo View。"
+                    launchAtLoginNotice = LaunchAtLoginNotice(
+                        message: "系统拒绝了开机自启动请求，请确认应用位于“应用程序”目录，并在“系统设置 › 通用 › 登录项”中允许 Duo View。",
+                        canOpenSystemSettings: true
+                    )
                 } else {
-                    launchAtLoginError = "系统拒绝了关闭开机自启动请求，请在“系统设置 › 通用 › 登录项”中手动关闭或移除 Duo View。"
+                    launchAtLoginNotice = LaunchAtLoginNotice(
+                        message: "系统拒绝了关闭开机自启动请求，请在“系统设置 › 通用 › 登录项”中手动关闭或移除 Duo View。",
+                        canOpenSystemSettings: true
+                    )
                 }
             } else {
-                launchAtLoginError = "无法更新开机自启动：\(error.localizedDescription)"
+                launchAtLoginNotice = LaunchAtLoginNotice(
+                    message: "无法更新开机自启动：\(error.localizedDescription)",
+                    canOpenSystemSettings: false
+                )
             }
         }
     }
 
-    private static func launchAtLoginMessage(for status: SMAppService.Status) -> String? {
+    private static func launchAtLoginNotice(for status: SMAppService.Status,
+                                             isUserAction: Bool) -> LaunchAtLoginNotice? {
         switch status {
         case .enabled, .notRegistered:
             return nil
         case .requiresApproval:
-            return "请在“系统设置 › 通用 › 登录项”中允许 Duo View。"
+            return LaunchAtLoginNotice(
+                message: "请在“系统设置 › 通用 › 登录项”中允许 Duo View。",
+                canOpenSystemSettings: true
+            )
         case .notFound:
-            return "未找到 Duo View 的登录项服务。"
+            return isUserAction
+                ? LaunchAtLoginNotice(message: "未找到 Duo View 的登录项服务。", canOpenSystemSettings: false)
+                : nil
         @unknown default:
-            return "无法读取开机自启动状态。"
+            return isUserAction
+                ? LaunchAtLoginNotice(message: "无法读取开机自启动状态。", canOpenSystemSettings: false)
+                : nil
         }
     }
 
@@ -264,14 +303,14 @@ final class AppSettings: ObservableObject {
     /// The ring tint, honoring the user's colors. Returns nil when the default black should be used.
     func batteryTint(_ battery: Battery?) -> NSColor? {
         switch battery?.state {
-        case .charging: return batteryChargingColor?.nsColor ?? Self.defaultChargingColor.nsColor
-        case .pluggedIn: return batteryPluggedInColor?.nsColor ?? Self.defaultPluggedInColor.nsColor
+        case .charging: return nsColor(for: \.batteryChargingColor) ?? Self.defaultChargingNSColor
+        case .pluggedIn: return nsColor(for: \.batteryPluggedInColor) ?? Self.defaultPluggedInNSColor
         case .onBattery:
-            guard let battery else { return batteryColor?.nsColor }
-            if battery.level <= 0.2 { return batteryCriticalColor?.nsColor ?? Self.defaultCriticalColor.nsColor }
-            if battery.isLowPowerMode || battery.level <= 0.4 { return batteryLowColor?.nsColor ?? Self.defaultLowColor.nsColor }
-            return batteryColor?.nsColor
-        case nil: return batteryColor?.nsColor
+            guard let battery else { return nsColor(for: \.batteryColor) }
+            if battery.level <= 0.2 { return nsColor(for: \.batteryCriticalColor) ?? Self.defaultCriticalNSColor }
+            if battery.isLowPowerMode || battery.level <= 0.4 { return nsColor(for: \.batteryLowColor) ?? Self.defaultLowNSColor }
+            return nsColor(for: \.batteryColor)
+        case nil: return nsColor(for: \.batteryColor)
         }
     }
 
@@ -301,6 +340,11 @@ final class AppSettings: ObservableObject {
         let hex = String(format: "%02X%02X%02X", r, g, b)
         let normalized = Color(red: Double(r) / 255, green: Double(g) / 255, blue: Double(b) / 255)
         return (normalized, hex)
+    }
+
+    func nsColor(for keyPath: WritableKeyPath<AppSettings, Color?>) -> NSColor? {
+        guard let key = key(for: keyPath) else { return nil }
+        return nsColorCache[key]
     }
 
     private func key(for keyPath: WritableKeyPath<AppSettings, Color?>) -> String? {
@@ -335,6 +379,11 @@ final class AppSettings: ObservableObject {
             defaults.removeObject(forKey: key)
         }
         isApplyingStoredColor = true
+        if let normalized {
+            nsColorCache[key] = normalized.nsColor
+        } else {
+            nsColorCache[key] = nil
+        }
         switch keyPath {
         case \.batteryColor: batteryColor = normalized
         case \.batteryChargingColor: batteryChargingColor = normalized
