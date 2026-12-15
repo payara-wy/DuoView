@@ -30,6 +30,23 @@ final class EnergyMonitor {
         let ticks: [pid_t: (owner: pid_t, user: UInt64, sys: UInt64)]
     }
 
+    private struct OwnerAggregate {
+        var cpuTicks: UInt64 = 0
+        var minStart: UInt64
+        var maxEnd: UInt64
+
+        init(timestamp: UInt64) {
+            minStart = timestamp
+            maxEnd = timestamp
+        }
+    }
+
+    private struct ProcessKey: Hashable {
+        let pid: pid_t
+        let startSec: UInt64
+        let startUsec: UInt64
+    }
+
     private static let windowSeconds: Double = 600
     private static let minimumObservationSeconds: Double = 60
     private static let sampleInterval: TimeInterval = 15
@@ -40,10 +57,15 @@ final class EnergyMonitor {
 
     /// Per-process ticks recorded by the background timer; old samples fall out of the window.
     private var history: [pid_t: [Sample]] = [:]
+    /// Deltas from helpers that exited inside the window, retained until the window expires.
+    private var retiredDeltas: [pid_t: [(windowTimestamp: UInt64, cpuTicks: UInt64)]] = [:]
+    /// Stable PID ownership cache keyed by process start time to survive PID reuse.
+    private var ownerCache: [ProcessKey: pid_t] = [:]
     private let sampleQueue = DispatchQueue(label: "DuoView.EnergyMonitor", qos: .utility)
     private var timer: Timer?
     private var warmupTimer: Timer?
     private var isRunning = false
+    private var isPaused = false
     private var isCollecting = false
     private var latestSampleID = 0
     private var appliedSampleID = 0
@@ -52,7 +74,7 @@ final class EnergyMonitor {
 
     /// Starts background sampling once. Call on the main thread at launch.
     func start() {
-        guard timer == nil else { return }
+        guard timer == nil, !isPaused else { return }
         isRunning = true
         recordSample()
         let warmup = Timer(timeInterval: Self.warmupDelay, repeats: false) { [weak self] _ in
@@ -79,6 +101,25 @@ final class EnergyMonitor {
         appliedSampleID = latestSampleID
         isCollecting = false
         history.removeAll()
+        retiredDeltas.removeAll()
+    }
+
+    /// Pauses sampling while keeping history, e.g. while the screen is asleep.
+    func setPaused(_ paused: Bool) {
+        if paused {
+            isPaused = true
+            isRunning = false
+            warmupTimer?.invalidate()
+            warmupTimer = nil
+            timer?.invalidate()
+            timer = nil
+            latestSampleID += 1
+            appliedSampleID = latestSampleID
+            isCollecting = false
+        } else {
+            isPaused = false
+            if AppSettings.shared.showHeavyApps { start() }
+        }
     }
 
     /// GUI apps whose average CPU usage over the available history in the last ten minutes is
@@ -89,12 +130,11 @@ final class EnergyMonitor {
         let cutoff = Self.cutoff(windowNow: nowWindow)
         let minObservation = Self.clockTicks(for: Self.minimumObservationSeconds)
         let coreCount = Double(max(ProcessInfo.processInfo.activeProcessorCount, 1))
+        pruneRetired(before: cutoff)
 
-        // Aggregate per-process deltas by the owning GUI application. Keeping the
-        // history per child PID avoids treating a helper exiting as a counter reset.
-        // Each process contributes its own average core usage over its observed span,
-        // so a short-lived helper cannot dilute or inflate the owning app's window.
-        var byOwner: [pid_t: (coreLoad: Double, maxObservation: UInt64)] = [:]
+        // Aggregate CPU ticks by the owning GUI application, using the overall observed span
+        // for that owner. Retired helper deltas remain part of the owner's total.
+        var byOwner: [pid_t: OwnerAggregate] = [:]
         for (_, allSamples) in history {
             let samples = allSamples.filter { $0.windowTimestamp >= cutoff }
             guard samples.count >= 2,
@@ -106,18 +146,26 @@ final class EnergyMonitor {
             let dSys = last.sys - first.sys
             guard dUser > 0 || dSys > 0 else { continue }
             let owner = last.owner
-            let observation = last.cpuTimestamp - first.cpuTimestamp
-            let processLoad = Double(dUser + dSys) / Double(observation)
-            var aggregate = byOwner[owner] ?? (0, 0)
-            aggregate.coreLoad += processLoad
-            aggregate.maxObservation = max(aggregate.maxObservation, observation)
+            var aggregate = byOwner[owner] ?? OwnerAggregate(timestamp: first.cpuTimestamp)
+            aggregate.cpuTicks &+= dUser + dSys
+            aggregate.minStart = min(aggregate.minStart, first.cpuTimestamp)
+            aggregate.maxEnd = max(aggregate.maxEnd, last.cpuTimestamp)
+            byOwner[owner] = aggregate
+        }
+
+        for (owner, deltas) in retiredDeltas {
+            let ticks = deltas.reduce(UInt64(0)) { $0 &+ $1.cpuTicks }
+            guard ticks > 0 else { continue }
+            var aggregate = byOwner[owner] ?? OwnerAggregate(timestamp: cutoff)
+            aggregate.cpuTicks &+= ticks
             byOwner[owner] = aggregate
         }
 
         var candidates: [(pid: pid_t, name: String, load: Double)] = []
         for (pid, aggregate) in byOwner {
-            guard aggregate.maxObservation >= minObservation else { continue }
-            let load = aggregate.coreLoad / coreCount
+            let span = aggregate.maxEnd > aggregate.minStart ? aggregate.maxEnd - aggregate.minStart : 0
+            guard span >= minObservation else { continue }
+            let load = Double(aggregate.cpuTicks) / Double(span) / coreCount
             guard load >= Self.threshold else { continue }
             guard let name = appName(for: pid) else { continue }
             candidates.append((pid, name, load))
@@ -144,9 +192,10 @@ final class EnergyMonitor {
         }
 
         sampleQueue.async { [weak self] in
-            let sample = Self.collectProcessTicks(regularApps: regularApps)
+            guard let self else { return }
+            let sample = self.collectProcessTicks(regularApps: regularApps)
             DispatchQueue.main.async {
-                guard let self, self.isRunning, sampleID > self.appliedSampleID else { return }
+                guard self.isRunning, sampleID > self.appliedSampleID else { return }
                 self.isCollecting = false
                 self.appliedSampleID = sampleID
                 self.mergeSample(cpuNow: sample.cpuTimestamp,
@@ -156,7 +205,7 @@ final class EnergyMonitor {
         }
     }
 
-    private static func collectProcessTicks(
+    private func collectProcessTicks(
         regularApps: [(pid: pid_t, bundlePrefix: String)]
     ) -> CollectedSample {
         let cpuNow = mach_absolute_time()
@@ -177,28 +226,41 @@ final class EnergyMonitor {
         let pids = allPIDs.filter { $0 > 0 }
 
         var ppidOf: [pid_t: pid_t] = [:]
+        var keyOf: [pid_t: ProcessKey] = [:]
         for pid in pids {
             var bsd = proc_bsdinfo()
-            if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdInfoSize) == bsdInfoSize {
+            if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Self.bsdInfoSize) == Self.bsdInfoSize {
                 ppidOf[pid] = pid_t(bsd.pbi_ppid)
+                keyOf[pid] = ProcessKey(pid: pid,
+                                        startSec: bsd.pbi_start_tvsec,
+                                        startUsec: bsd.pbi_start_tvusec)
             }
         }
 
+        var activeKeys = Set<ProcessKey>()
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         func owner(for pid: pid_t) -> pid_t? {
+            guard let key = keyOf[pid] else { return nil }
+            activeKeys.insert(key)
+            if let cached = ownerCache[key], regularSet.contains(cached) { return cached }
+
             var current = pid
             var hops = 0
             while current > 1 && hops < 16 {
-                if regularSet.contains(current) { return current }
+                if regularSet.contains(current) {
+                    ownerCache[key] = current
+                    return current
+                }
                 guard let parent = ppidOf[current], parent != current else { break }
                 current = parent
                 hops += 1
             }
             // Safari/WebKit and other launchd-hosted helpers are not descendants
             // of the GUI app, but their executable still lives inside its bundle.
-            var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
             if proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count)) > 0 {
                 let path = String(cString: pathBuffer)
                 if let match = regularApps.first(where: { path.hasPrefix($0.bundlePrefix) }) {
+                    ownerCache[key] = match.pid
                     return match.pid
                 }
             }
@@ -206,13 +268,14 @@ final class EnergyMonitor {
         }
 
         var current: [pid_t: (owner: pid_t, user: UInt64, sys: UInt64)] = [:]
-        for pid in pids {
+        for pid in ppidOf.keys {
             guard let ownerPID = owner(for: pid) else { continue }
             var info = proc_taskinfo()
-            let r = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, taskInfoSize)
-            guard r == taskInfoSize else { continue }
+            let r = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, Self.taskInfoSize)
+            guard r == Self.taskInfoSize else { continue }
             current[pid] = (ownerPID, info.pti_total_user, info.pti_total_system)
         }
+        ownerCache = ownerCache.filter { activeKeys.contains($0.key) }
         return CollectedSample(cpuTimestamp: cpuNow, windowTimestamp: windowNow, ticks: current)
     }
 
@@ -231,7 +294,29 @@ final class EnergyMonitor {
         }
         let currentPIDs = Set(current.keys)
         let exited = history.keys.filter { !currentPIDs.contains($0) }
-        for pid in exited { history[pid] = nil }
+        for pid in exited {
+            if let samples = history[pid], samples.count >= 2,
+               let first = samples.first, let last = samples.last,
+               last.user >= first.user, last.sys >= first.sys {
+                let ticks = (last.user - first.user) &+ (last.sys - first.sys)
+                if ticks > 0 {
+                    retiredDeltas[last.owner, default: []].append((last.windowTimestamp, ticks))
+                }
+            }
+            history[pid] = nil
+        }
+        pruneRetired(before: cutoff)
+    }
+
+    private func pruneRetired(before cutoff: UInt64) {
+        for (owner, deltas) in retiredDeltas {
+            let kept = deltas.filter { $0.windowTimestamp >= cutoff }
+            if kept.isEmpty {
+                retiredDeltas[owner] = nil
+            } else {
+                retiredDeltas[owner] = kept
+            }
+        }
     }
 
     /// Only real GUI apps count: those with a regular activation policy and a display name.

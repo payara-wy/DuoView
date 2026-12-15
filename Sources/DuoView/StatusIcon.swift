@@ -35,28 +35,47 @@ enum StatusIcon {
         displaySize + reservedWidth + horizontalPadding
     }
 
-    private static func numberFont(size: CGFloat) -> NSFont {
+    private static let numberFont62: NSFont = makeNumberFont(size: 6.2)
+    private static let numberFont72: NSFont = makeNumberFont(size: 7.2)
+    private static var gapWidthCache: [Int: CGFloat] = [:]
+    private static var symbolCache: [String: NSImage] = [:]
+
+    private static func makeNumberFont(size: CGFloat) -> NSFont {
         let base = NSFont.systemFont(ofSize: size, weight: .bold)
         return base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: size) } ?? base
     }
 
-    private static func defaultInk(for appearance: NSAppearance) -> NSColor {
-        _ = appearance
-        return .black
+    private static func numberFont(forPercent percent: Int) -> NSFont {
+        percent >= 100 ? numberFont62 : numberFont72
     }
 
-    /// A user color that is achromatic (black/white/gray) adapts to the menu bar appearance
-    /// (white on dark, black on light). Chromatic colors are drawn exactly as chosen.
+    private static func defaultInk(for appearance: NSAppearance) -> NSColor {
+        let darkNames: [NSAppearance.Name] = [
+            .darkAqua, .vibrantDark,
+            .accessibilityHighContrastDarkAqua, .accessibilityHighContrastVibrantDark
+        ]
+        let lightNames: [NSAppearance.Name] = [
+            .aqua, .vibrantLight,
+            .accessibilityHighContrastAqua, .accessibilityHighContrastVibrantLight
+        ]
+        let match = appearance.bestMatch(from: darkNames + lightNames)
+        return (match.map { darkNames.contains($0) } ?? false) ? .white : .black
+    }
+
+    /// Custom colors are drawn strictly as chosen; only normalize the color space.
     static func colorForBackground(_ color: NSColor, effectiveAppearance: NSAppearance) -> NSColor {
-        guard let rgb = color.usingColorSpace(.sRGB) else { return defaultInk(for: effectiveAppearance) }
-        func clamp(_ value: CGFloat) -> CGFloat { value.isFinite ? min(max(value, 0), 1) : 0 }
-        let red = clamp(rgb.redComponent)
-        let green = clamp(rgb.greenComponent)
-        let blue = clamp(rgb.blueComponent)
-        let maxC = max(red, green, blue)
-        let minC = min(red, green, blue)
-        _ = (maxC, minC)
-        return rgb
+        color.usingColorSpace(.sRGB) ?? defaultInk(for: effectiveAppearance)
+    }
+
+    private static func cachedSymbol(named name: String, config: NSImage.SymbolConfiguration,
+                                     cacheKey: String) -> NSImage? {
+        if let cached = symbolCache[cacheKey] { return cached }
+        guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config),
+            symbol.size.width > 0, symbol.size.height > 0 else { return nil }
+        if symbolCache.count > 32 { symbolCache.removeAll(keepingCapacity: true) }
+        symbolCache[cacheKey] = symbol
+        return symbol
     }
 
     private static func snapToPixel(_ value: CGFloat, in view: NSView) -> CGFloat {
@@ -85,6 +104,7 @@ enum StatusIcon {
                      showCPU: Bool = true, showMemory: Bool = true,
                      cpuColor: NSColor? = nil, memoryColor: NSColor? = nil,
                      dimOpacity: CGFloat = defaultDim,
+                     volumeDisplayStyle: VolumeDisplayStyle = .dots,
                      in view: NSView) {
         guard !view.bounds.isEmpty, let ctx = NSGraphicsContext.current?.cgContext else { return }
         let appearance = view.effectiveAppearance
@@ -128,7 +148,7 @@ enum StatusIcon {
 
         drawVolume(snapshot.isMuted ? 0 : snapshot.volume ?? 0, isMuted: snapshot.isMuted,
                    trackInk: baseInk, activeInk: resolve(volumeTint) ?? baseInk,
-                   dim: dim, launch: launch)
+                   dim: dim, launch: launch, style: volumeDisplayStyle)
 
         if let flash {
             drawDevice(flash)
@@ -245,9 +265,12 @@ enum StatusIcon {
     private static func powerGapWidth(_ battery: Battery) -> CGFloat {
         if battery.isCharging || battery.isPluggedIn { return 5.3 }
         let percent = Int((battery.level * 100).rounded())
-        let font = numberFont(size: percent >= 100 ? 6.2 : 7.2)
+        if let cached = gapWidthCache[percent] { return cached }
+        let font = numberFont(forPercent: percent)
         let number = NSAttributedString(string: "\(percent)", attributes: [.font: font, .kern: -0.2])
-        return number.size().width
+        let width = number.size().width
+        gapWidthCache[percent] = width
+        return width
     }
 
     private static func halfGap(_ width: CGFloat, amount: CGFloat) -> CGFloat {
@@ -277,7 +300,7 @@ enum StatusIcon {
         grow(around: NSPoint(x: center.x, y: 17), by: amount)
         guard onPower else {
             let percent = Int((battery.level * 100).rounded())
-            let font = numberFont(size: percent >= 100 ? 6.2 : 7.2)
+            let font = numberFont(forPercent: percent)
             let number = NSAttributedString(string: "\(percent)", attributes: [
                 .font: font, .foregroundColor: ink, .kern: -0.2
             ])
@@ -362,9 +385,8 @@ enum StatusIcon {
     private static func drawHotspot(ink: NSColor, dim: CGFloat, launch: LaunchAnimation?) {
         let config = NSImage.SymbolConfiguration(pointSize: 20, weight: .semibold)
             .applying(.init(hierarchicalColor: ink))
-        guard let symbol = NSImage(systemSymbolName: "personalhotspot", accessibilityDescription: nil)?
-            .withSymbolConfiguration(config),
-            symbol.size.width > 0, symbol.size.height > 0 else {
+        let key = "personalhotspot-\(ink.hashValue)"
+        guard let symbol = cachedSymbol(named: "personalhotspot", config: config, cacheKey: key) else {
             drawWiFi(.connected(bars: nil), ink: ink, dim: dim, launch: launch)
             return
         }
@@ -405,9 +427,8 @@ enum StatusIcon {
     private static func drawDevice(_ flash: DeviceFlash) {
         let config = NSImage.SymbolConfiguration(pointSize: 20, weight: .semibold)
             .applying(.init(hierarchicalColor: .systemBlue))
-        guard let symbol = NSImage(systemSymbolName: flash.symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(config),
-            symbol.size.width > 0, symbol.size.height > 0 else { return }
+        guard let symbol = cachedSymbol(named: flash.symbol, config: config,
+                                        cacheKey: "\(flash.symbol)-blue") else { return }
         let scale = min(11.5 / symbol.size.width, 9.5 / symbol.size.height) * flash.scale
         let size = NSSize(width: symbol.size.width * scale, height: symbol.size.height * scale)
         symbol.draw(in: NSRect(x: center.x - size.width / 2, y: 8.9 - size.height / 2,
@@ -427,8 +448,9 @@ enum StatusIcon {
 
     private static func drawVolume(_ level: Double, isMuted: Bool,
                                    trackInk: NSColor, activeInk: NSColor,
-                                   dim: CGFloat, launch: LaunchAnimation?) {
-        switch AppSettings.shared.volumeDisplayStyle {
+                                   dim: CGFloat, launch: LaunchAnimation?,
+                                   style: VolumeDisplayStyle) {
+        switch style {
         case .dots:
             drawVolumeDots(level: level, isMuted: isMuted, trackInk: trackInk, activeInk: activeInk, dim: dim, launch: launch)
         case .arc:
@@ -604,6 +626,7 @@ final class StatusIconView: NSView {
                         showCPU: showCPU, showMemory: showMemory,
                         cpuColor: cpuColor, memoryColor: memoryColor,
                         dimOpacity: dimOpacity,
+                        volumeDisplayStyle: volumeDisplayStyle,
                         in: self)
     }
 

@@ -14,35 +14,80 @@ final class BluetoothAudio {
     private var known: Set<String> = []
     private var hasInitializedKnown = false
     private var uidCache: [AudioObjectID: String] = [:]
+    private var registeredSystemListeners: Set<UInt32> = []
+    private var listenerRetryAttempts = 0
     private lazy var devicesListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
         self?.queue.async { [weak self] in self?.devicesChanged() }
     }
     private lazy var restartListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
         self?.queue.async { [weak self] in
             guard let self else { return }
+            self.uidCache.removeAll()
             if let current = self.connected() {
                 self.known = Set(current.keys)
                 self.hasInitializedKnown = true
+            } else {
+                self.known.removeAll()
+                self.hasInitializedKnown = false
             }
         }
     }
 
     init() {
-        if let initial = connected() {
-            known = Set(initial.keys)
-            hasInitializedKnown = true
+        registerSystemListeners()
+        queue.async { [weak self] in
+            guard let self, !self.hasInitializedKnown, let initial = self.connected() else { return }
+            self.known = Set(initial.keys)
+            self.hasInitializedKnown = true
         }
-        var devices = Self.devicesAddress
-        var restart = Self.serviceRestartAddress
-        AudioObjectAddPropertyListenerBlock(system, &devices, queue, devicesListener)
-        AudioObjectAddPropertyListenerBlock(system, &restart, queue, restartListener)
     }
 
     deinit {
-        var devices = Self.devicesAddress
-        var restart = Self.serviceRestartAddress
-        AudioObjectRemovePropertyListenerBlock(system, &devices, queue, devicesListener)
-        AudioObjectRemovePropertyListenerBlock(system, &restart, queue, restartListener)
+        unregisterSystemListeners()
+    }
+
+    private func registerSystemListeners() {
+        let entries: [(UInt32, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = [
+            (Self.devicesAddress.mSelector, Self.devicesAddress, devicesListener),
+            (Self.serviceRestartAddress.mSelector, Self.serviceRestartAddress, restartListener)
+        ]
+        for (selector, address, listener) in entries where !registeredSystemListeners.contains(selector) {
+            var mutable = address
+            if AudioObjectAddPropertyListenerBlock(system, &mutable, queue, listener) == noErr {
+                registeredSystemListeners.insert(selector)
+            }
+        }
+        if registeredSystemListeners.count < entries.count {
+            scheduleListenerRetry()
+        } else {
+            listenerRetryAttempts = 0
+        }
+    }
+
+    private func unregisterSystemListeners() {
+        let entries: [(UInt32, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = [
+            (Self.devicesAddress.mSelector, Self.devicesAddress, devicesListener),
+            (Self.serviceRestartAddress.mSelector, Self.serviceRestartAddress, restartListener)
+        ]
+        for (selector, address, listener) in entries where registeredSystemListeners.contains(selector) {
+            var mutable = address
+            AudioObjectRemovePropertyListenerBlock(system, &mutable, queue, listener)
+            registeredSystemListeners.remove(selector)
+        }
+    }
+
+    private func scheduleListenerRetry() {
+        guard listenerRetryAttempts < 5 else { return }
+        let delay = min(4.0, 0.5 * pow(2.0, Double(listenerRetryAttempts)))
+        listenerRetryAttempts += 1
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.registerSystemListeners()
+            if self.listenerRetryAttempts == 0 && !self.hasInitializedKnown, let initial = self.connected() {
+                self.known = Set(initial.keys)
+                self.hasInitializedKnown = true
+            }
+        }
     }
 
     private static var devicesAddress: AudioObjectPropertyAddress {
@@ -63,7 +108,7 @@ final class BluetoothAudio {
         }
         let addedKeys = currentKeys.subtracting(known)
         known = currentKeys
-        if let key = addedKeys.first, let device = current[key] {
+        if let key = addedKeys.sorted().first, let device = current[key] {
             let symbol = AudioOutput.bluetoothSymbol(forName: AudioOutput.name(of: device))
             DispatchQueue.main.async { [weak self] in self?.onConnect?(symbol) }
         }

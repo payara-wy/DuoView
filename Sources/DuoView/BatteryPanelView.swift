@@ -10,21 +10,25 @@ struct BatteryPanelView: View {
     let snapshot: Snapshot
     let onOpenBatterySettings: () -> Void
     private let heavyApps: [EnergyMonitor.AppUsage]
-    @ObservedObject var settings = AppSettings.shared
+    private let showPowerSource: Bool
+    private let showHeavyApps: Bool
 
     init(snapshot: Snapshot, onOpenBatterySettings: @escaping () -> Void) {
+        let settings = AppSettings.shared
         self.snapshot = snapshot
         self.onOpenBatterySettings = onOpenBatterySettings
-        self.heavyApps = AppSettings.shared.showHeavyApps ? EnergyMonitor.shared.heavyApps(limit: 6) : []
+        self.showPowerSource = settings.showPowerSource
+        self.showHeavyApps = settings.showHeavyApps
+        self.heavyApps = settings.showHeavyApps ? EnergyMonitor.shared.heavyApps(limit: 6) : []
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if settings.showPowerSource {
+            if showPowerSource {
                 powerRow
                 Divider()
             }
-            if settings.showHeavyApps {
+            if showHeavyApps {
                 heavyAppsSection
                 Divider()
             }

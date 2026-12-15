@@ -11,7 +11,7 @@ cp LICENSE NOTICE CREDITS.md "$APP/Contents/Resources/"
 cp "$(swift build -c release --show-bin-path)/DuoView" "$APP/Contents/MacOS/"
 cp Support/Info.plist "$APP/Contents/Info.plist"
 # Desktop sync stamps FinderInfo on app bundles, and codesign refuses to sign over it.
-xattr -cr "$APP" 2>/dev/null || true
+xattr -cr "$APP"
 
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 REQUIRE_SIGNED="${REQUIRE_SIGNED:-0}"

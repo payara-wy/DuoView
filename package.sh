@@ -2,6 +2,10 @@
 # Builds build/DuoView-<version>.dmg with the app and a shortcut to Applications.
 set -euo pipefail
 cd "$(dirname "$0")"
+NOTARIZE="${NOTARIZE:-0}"
+if [[ "$NOTARIZE" == "1" ]]; then
+  : "${NOTARY_PROFILE:?NOTARY_PROFILE is required when NOTARIZE=1}"
+fi
 ./build.sh
 VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Support/Info.plist)
 if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
@@ -22,7 +26,8 @@ cleanup() {
   rm -rf "$STAGE"
 }
 trap cleanup EXIT
-NOTARIZE="${NOTARIZE:-0}"
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if [[ "$NOTARIZE" == "1" ]]; then
   : "${NOTARY_PROFILE:?NOTARY_PROFILE is required when NOTARIZE=1}"
   APP_ZIP="$STAGE/DuoView.zip"

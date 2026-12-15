@@ -28,12 +28,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let colorEditingState = ColorEditingState()
     private var colorPanelObserver: NSObjectProtocol?
     private var lastAccessibilitySummary: String?
-    private var isShowingAbout = false
+    private var aboutWindowController: NSWindowController?
     private var lastShowCPU = AppSettings.shared.showCPU
     private var lastShowMemory = AppSettings.shared.showMemory
     private var lastShowHeavyApps = AppSettings.shared.showHeavyApps
 
+    private func buildMainMenu() {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        main.addItem(appItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "退出 Duo View", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+
+        let editItem = NSMenuItem()
+        main.addItem(editItem)
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+
+        let windowItem = NSMenuItem()
+        main.addItem(windowItem)
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowItem.submenu = windowMenu
+        NSApp.mainMenu = main
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        buildMainMenu()
         statusItem = NSStatusBar.system.statusItem(withLength: StatusIcon.statusItemLength())
         statusItem.autosaveName = "DuoView"
         if let button = statusItem.button {
@@ -89,11 +116,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                              name: NSWorkspace.screensDidSleepNotification, object: nil)
         wsCenter.addObserver(self, selector: #selector(screenDidWake),
                              name: NSWorkspace.screensDidWakeNotification, object: nil)
-        colorPanelObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification,
-            object: NSColorPanel.shared,
-            queue: .main
-        ) { [weak self] _ in self?.stopPickingColor(hidePanel: false) }
         playLaunchAnimation()
     }
 
@@ -104,11 +126,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func screenDidSleep() {
         meter.setPaused(true)
         monitor.setPaused(true)
+        EnergyMonitor.shared.setPaused(true)
     }
 
     @objc private func screenDidWake() {
         meter.setPaused(false)
         monitor.setPaused(false)
+        EnergyMonitor.shared.setPaused(false)
     }
 
     // MARK: - Menus & windows
@@ -149,6 +173,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.styleMask = [.titled, .closable, .miniaturizable]
             window.isReleasedWhenClosed = false
             window.delegate = self
+            window.center()
+            window.setFrameAutosaveName("DuoViewSettingsWindow")
             let controller = NSWindowController(window: window)
             settingsWindowController = controller
         }
@@ -159,15 +185,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func openAboutWindow() {
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.isShowingAbout else { return }
-            self.isShowingAbout = true
-            defer { self.isShowingAbout = false }
-            let alert = NSAlert()
-            alert.messageText = "Duo View"
-            alert.informativeText = "菜单栏电池、Wi-Fi 与音量图标，附 CPU / 内存活动条。\n\nGitHub：https://github.com/payara-wy"
-            alert.alertStyle = .informational
+            guard let self else { return }
+            if self.aboutWindowController == nil {
+                let text = NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 90))
+                text.isEditable = false
+                text.drawsBackground = false
+                text.string = "菜单栏电池、Wi-Fi 与音量图标，附 CPU / 内存活动条。\n\nGitHub：https://github.com/payara-wy"
+                text.alignment = .center
+                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 110),
+                                      styleMask: [.titled, .closable], backing: .buffered, defer: false)
+                window.title = "关于 Duo View"
+                window.contentView = text
+                window.isReleasedWhenClosed = false
+                window.center()
+                self.aboutWindowController = NSWindowController(window: window)
+            }
+            self.aboutWindowController?.showWindow(nil)
+            self.aboutWindowController?.window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-            alert.runModal()
         }
     }
 
@@ -181,8 +216,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func handleClick() {
         guard statusItem.button != nil else { return }
         let event = NSApp.currentEvent
-        let isRight = event?.type == .rightMouseUp
+        let isCurrentButtonEvent = event?.window === statusItem.button?.window
+        let isRight = isCurrentButtonEvent && (
+            event?.type == .rightMouseUp
             || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true)
+        )
         let menu = isRight ? makeSettingsEntryMenu() : makeBatteryMenu()
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
@@ -222,6 +260,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// A color row tapped in the settings window: open the system color panel.
     func pickColor(_ keyPath: WritableKeyPath<AppSettings, Color?>) {
+        if colorPanelObserver == nil {
+            let panel = NSColorPanel.shared
+            colorPanelObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: panel,
+                queue: .main
+            ) { [weak self] _ in self?.stopPickingColor(hidePanel: false) }
+        }
         let panel = NSColorPanel.shared
         panel.setTarget(nil)
         panel.setAction(nil)
@@ -239,15 +285,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func resetColor(_ keyPath: WritableKeyPath<AppSettings, Color?>) {
         AppSettings.shared.setColor(keyPath, to: nil)
         guard colorKeyPath == keyPath else { return }
-        colorKeyPath = nil
-        let panel = NSColorPanel.shared
-        panel.setTarget(nil)
-        panel.setAction(nil)
-        panel.color = AppSettings.defaultColor(for: keyPath).nsColor
+        stopPickingColor(hidePanel: true)
     }
 
     private func stopPickingColor(hidePanel: Bool = true) {
         colorKeyPath = nil
+        guard NSColorPanel.sharedColorPanelExists else { return }
         let panel = NSColorPanel.shared
         panel.setTarget(nil)
         panel.setAction(nil)

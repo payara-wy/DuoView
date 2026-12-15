@@ -41,7 +41,7 @@ final class AppSettings: ObservableObject {
         case \.batteryLowColor: return defaultLowColor
         case \.batteryCriticalColor: return defaultCriticalColor
         case \.bluetoothVolumeColor: return defaultBluetoothVolumeColor
-        default: return .black
+        default: return Color(nsColor: .labelColor)
         }
     }
 
@@ -91,34 +91,34 @@ final class AppSettings: ObservableObject {
 
     /// Ring colors. nil = default (battery follows charge state, the rest follow the menu bar).
     @Published var batteryColor: Color? {
-        didSet { defaults.set(hex(batteryColor), forKey: Keys.batteryColor) }
+        didSet { persistColor(batteryColor, forKey: Keys.batteryColor) }
     }
     @Published var batteryChargingColor: Color? {
-        didSet { defaults.set(hex(batteryChargingColor), forKey: Keys.batteryChargingColor) }
+        didSet { persistColor(batteryChargingColor, forKey: Keys.batteryChargingColor) }
     }
     /// Color when plugged in but not charging (full, or paused by optimized charging).
     @Published var batteryPluggedInColor: Color? {
-        didSet { defaults.set(hex(batteryPluggedInColor), forKey: Keys.batteryPluggedInColor) }
+        didSet { persistColor(batteryPluggedInColor, forKey: Keys.batteryPluggedInColor) }
     }
     @Published var batteryLowColor: Color? {
-        didSet { defaults.set(hex(batteryLowColor), forKey: Keys.batteryLowColor) }
+        didSet { persistColor(batteryLowColor, forKey: Keys.batteryLowColor) }
     }
     /// Color at or below 20%, which takes precedence over the low-battery color.
     @Published var batteryCriticalColor: Color? {
-        didSet { defaults.set(hex(batteryCriticalColor), forKey: Keys.batteryCriticalColor) }
+        didSet { persistColor(batteryCriticalColor, forKey: Keys.batteryCriticalColor) }
     }
     @Published var volumeColor: Color? {
-        didSet { defaults.set(hex(volumeColor), forKey: Keys.volumeColor) }
+        didSet { persistColor(volumeColor, forKey: Keys.volumeColor) }
     }
     /// Volume dots while the output is a Bluetooth device.
     @Published var bluetoothVolumeColor: Color? {
-        didSet { defaults.set(hex(bluetoothVolumeColor), forKey: Keys.bluetoothVolumeColor) }
+        didSet { persistColor(bluetoothVolumeColor, forKey: Keys.bluetoothVolumeColor) }
     }
     @Published var cpuColor: Color? {
-        didSet { defaults.set(hex(cpuColor), forKey: Keys.cpuColor) }
+        didSet { persistColor(cpuColor, forKey: Keys.cpuColor) }
     }
     @Published var memoryColor: Color? {
-        didSet { defaults.set(hex(memoryColor), forKey: Keys.memoryColor) }
+        didSet { persistColor(memoryColor, forKey: Keys.memoryColor) }
     }
 
     private enum Keys {
@@ -269,14 +269,23 @@ final class AppSettings: ObservableObject {
 
     // MARK: - Color <-> hex
 
-    private func hex(_ color: Color?) -> String? {
-        guard let color, let c = NSColor(color).usingColorSpace(.sRGB) else { return nil }
+    private func persistColor(_ color: Color?, forKey key: String) {
+        guard let color else {
+            defaults.removeObject(forKey: key)
+            return
+        }
+        var resolved: NSColor?
+        NSApp.effectiveAppearance.performAsCurrentDrawingAppearance {
+            resolved = NSColor(color).usingColorSpace(.sRGB)
+        }
+        guard let c = resolved else { return }
         func channel(_ value: CGFloat) -> Int {
             guard value.isFinite else { return 0 }
             return Int((min(max(value, 0), 1) * 255).rounded())
         }
-        return String(format: "%02X%02X%02X",
-                      channel(c.redComponent), channel(c.greenComponent), channel(c.blueComponent))
+        let hex = String(format: "%02X%02X%02X",
+                         channel(c.redComponent), channel(c.greenComponent), channel(c.blueComponent))
+        defaults.set(hex, forKey: key)
     }
 
     private static func color(from hex: String?) -> Color? {
@@ -289,5 +298,11 @@ final class AppSettings: ObservableObject {
 }
 
 extension Color {
-    var nsColor: NSColor { NSColor(self) }
+    var nsColor: NSColor {
+        var result = NSColor(self)
+        NSApp.effectiveAppearance.performAsCurrentDrawingAppearance {
+            result = NSColor(self).usingColorSpace(.sRGB) ?? NSColor(self)
+        }
+        return result
+    }
 }
