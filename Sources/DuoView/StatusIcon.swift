@@ -547,6 +547,11 @@ final class StatusIconView: NSView {
                 cpu: Double = 0, memory: Double = 0,
                 cpuVisible: Bool = true, memoryVisible: Bool = true,
                 cpuColor: NSColor? = nil, memoryColor: NSColor? = nil) {
+        let changed = !hasDrawn || self.snapshot != snapshot || self.tint != tint ||
+            self.volumeTint != volumeTint || self.flash != flash || self.launch != launch ||
+            self.cpu != cpu || self.memory != memory || self.cpuVisible != cpuVisible ||
+            self.memoryVisible != memoryVisible || self.cpuColor != cpuColor ||
+            self.memoryColor != memoryColor
         self.snapshot = snapshot
         self.tint = tint
         self.volumeTint = volumeTint
@@ -556,15 +561,10 @@ final class StatusIconView: NSView {
         self.memory = memory
         self.cpuVisible = cpuVisible
         self.memoryVisible = memoryVisible
-        let changed = !hasDrawn || self.snapshot != snapshot || self.tint != tint ||
-            self.volumeTint != volumeTint || self.flash != flash || self.launch != launch ||
-            self.cpu != cpu || self.memory != memory || self.cpuVisible != cpuVisible ||
-            self.memoryVisible != memoryVisible || self.cpuColor != cpuColor ||
-            self.memoryColor != memoryColor
         self.cpuColor = cpuColor
         self.memoryColor = memoryColor
         hasDrawn = true
-        if changed { needsDisplay = true }
+        if changed || bounds.isEmpty { needsDisplay = true }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -574,6 +574,11 @@ final class StatusIconView: NSView {
                         cpuVisible: cpuVisible, memoryVisible: memoryVisible,
                         cpuColor: cpuColor, memoryColor: memoryColor,
                         in: self)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        needsDisplay = true
     }
 
     override func viewDidChangeEffectiveAppearance() {
