@@ -9,8 +9,12 @@ struct AudioOutput: Identifiable, Equatable {
 
     var isBluetooth: Bool { Self.isBluetooth(id) }
 
+    static func transportType(of device: AudioObjectID) -> UInt32? {
+        number(device, kAudioDevicePropertyTransportType)
+    }
+
     static func isBluetooth(_ device: AudioObjectID) -> Bool {
-        let transport = number(device, kAudioDevicePropertyTransportType) ?? 0
+        let transport = transportType(of: device) ?? 0
         return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
     }
 

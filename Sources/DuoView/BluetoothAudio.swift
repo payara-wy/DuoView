@@ -16,6 +16,7 @@ final class BluetoothAudio {
     private var uidCache: [AudioObjectID: String] = [:]
     private var registeredSystemListeners: Set<UInt32> = []
     private var listenerRetryAttempts = 0
+    private var knownInitGeneration = 0
     private lazy var devicesListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
         self?.queue.async { [weak self] in self?.devicesChanged() }
     }
@@ -29,16 +30,16 @@ final class BluetoothAudio {
             } else {
                 self.known.removeAll()
                 self.hasInitializedKnown = false
+                self.startKnownInitialization()
             }
         }
     }
 
     init() {
-        registerSystemListeners()
         queue.async { [weak self] in
-            guard let self, !self.hasInitializedKnown, let initial = self.connected() else { return }
-            self.known = Set(initial.keys)
-            self.hasInitializedKnown = true
+            guard let self else { return }
+            self.registerSystemListeners()
+            self.startKnownInitialization()
         }
     }
 
@@ -73,6 +74,25 @@ final class BluetoothAudio {
             var mutable = address
             AudioObjectRemovePropertyListenerBlock(system, &mutable, queue, listener)
             registeredSystemListeners.remove(selector)
+        }
+    }
+
+    private func startKnownInitialization() {
+        knownInitGeneration += 1
+        attemptKnownInitialization(generation: knownInitGeneration, attempt: 0)
+    }
+
+    private func attemptKnownInitialization(generation: Int, attempt: Int) {
+        guard generation == knownInitGeneration, !hasInitializedKnown else { return }
+        if let current = connected() {
+            known = Set(current.keys)
+            hasInitializedKnown = true
+            return
+        }
+        guard attempt < 5 else { return }
+        let delay = min(4.0, 0.5 * pow(2.0, Double(attempt)))
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.attemptKnownInitialization(generation: generation, attempt: attempt + 1)
         }
     }
 
@@ -116,15 +136,24 @@ final class BluetoothAudio {
 
     private func connected() -> [String: AudioObjectID]? {
         guard let outputs = AudioOutput.all() else { return nil }
-        var activeIDs = Set<AudioObjectID>()
+        let presentIDs = Set(outputs.map(\.id))
+        uidCache = uidCache.filter { presentIDs.contains($0.key) }
         var result: [String: AudioObjectID] = [:]
-        for output in outputs where output.isBluetooth {
-            activeIDs.insert(output.id)
-            guard let uid = AudioOutput.uid(of: output.id) ?? uidCache[output.id] else { continue }
-            uidCache[output.id] = uid
-            result[uid] = output.id
+        for output in outputs {
+            if let transport = AudioOutput.transportType(of: output.id) {
+                let isBT = transport == kAudioDeviceTransportTypeBluetooth
+                    || transport == kAudioDeviceTransportTypeBluetoothLE
+                if isBT {
+                    guard let uid = AudioOutput.uid(of: output.id) ?? uidCache[output.id] else { continue }
+                    uidCache[output.id] = uid
+                    result[uid] = output.id
+                } else {
+                    uidCache[output.id] = nil
+                }
+            } else if let cachedUID = uidCache[output.id] {
+                result[cachedUID] = output.id
+            }
         }
-        uidCache = uidCache.filter { activeIDs.contains($0.key) }
         return result
     }
 }

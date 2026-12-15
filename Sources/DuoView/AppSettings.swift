@@ -252,17 +252,40 @@ final class AppSettings: ObservableObject {
 
     /// KeyPath-based writes; @State/@Binding macros aren't available under Command Line Tools,
     /// so the panel routes optional-color writes through here.
+    private static func normalizeToSRGB(_ color: Color) -> (color: Color, hex: String)? {
+        var resolved: NSColor?
+        NSApp.effectiveAppearance.performAsCurrentDrawingAppearance {
+            resolved = NSColor(color).usingColorSpace(.sRGB)
+        }
+        guard let c = resolved else { return nil }
+        func channel(_ value: CGFloat) -> Int {
+            guard value.isFinite else { return 0 }
+            return Int((min(max(value, 0), 1) * 255).rounded())
+        }
+        let r = channel(c.redComponent), g = channel(c.greenComponent), b = channel(c.blueComponent)
+        let hex = String(format: "%02X%02X%02X", r, g, b)
+        let normalized = Color(red: Double(r) / 255, green: Double(g) / 255, blue: Double(b) / 255)
+        return (normalized, hex)
+    }
+
     func setColor(_ keyPath: WritableKeyPath<AppSettings, Color?>, to color: Color?) {
+        let normalized: Color?
+        if let color {
+            guard let converted = Self.normalizeToSRGB(color) else { return }
+            normalized = converted.color
+        } else {
+            normalized = nil
+        }
         switch keyPath {
-        case \.batteryColor: batteryColor = color
-        case \.batteryChargingColor: batteryChargingColor = color
-        case \.batteryPluggedInColor: batteryPluggedInColor = color
-        case \.batteryLowColor: batteryLowColor = color
-        case \.batteryCriticalColor: batteryCriticalColor = color
-        case \.volumeColor: volumeColor = color
-        case \.bluetoothVolumeColor: bluetoothVolumeColor = color
-        case \.cpuColor: cpuColor = color
-        case \.memoryColor: memoryColor = color
+        case \.batteryColor: batteryColor = normalized
+        case \.batteryChargingColor: batteryChargingColor = normalized
+        case \.batteryPluggedInColor: batteryPluggedInColor = normalized
+        case \.batteryLowColor: batteryLowColor = normalized
+        case \.batteryCriticalColor: batteryCriticalColor = normalized
+        case \.volumeColor: volumeColor = normalized
+        case \.bluetoothVolumeColor: bluetoothVolumeColor = normalized
+        case \.cpuColor: cpuColor = normalized
+        case \.memoryColor: memoryColor = normalized
         default: break
         }
     }
@@ -274,18 +297,8 @@ final class AppSettings: ObservableObject {
             defaults.removeObject(forKey: key)
             return
         }
-        var resolved: NSColor?
-        NSApp.effectiveAppearance.performAsCurrentDrawingAppearance {
-            resolved = NSColor(color).usingColorSpace(.sRGB)
-        }
-        guard let c = resolved else { return }
-        func channel(_ value: CGFloat) -> Int {
-            guard value.isFinite else { return 0 }
-            return Int((min(max(value, 0), 1) * 255).rounded())
-        }
-        let hex = String(format: "%02X%02X%02X",
-                         channel(c.redComponent), channel(c.greenComponent), channel(c.blueComponent))
-        defaults.set(hex, forKey: key)
+        guard let normalized = Self.normalizeToSRGB(color) else { return }
+        defaults.set(normalized.hex, forKey: key)
     }
 
     private static func color(from hex: String?) -> Color? {

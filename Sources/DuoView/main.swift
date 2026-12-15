@@ -29,6 +29,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var colorPanelObserver: NSObjectProtocol?
     private var lastAccessibilitySummary: String?
     private var aboutWindowController: NSWindowController?
+    private enum SleepReason: Hashable { case screen, system, session }
+    private var sleepReasons: Set<SleepReason> = []
+    private var isSuspended: Bool { !sleepReasons.isEmpty }
     private var lastShowCPU = AppSettings.shared.showCPU
     private var lastShowMemory = AppSettings.shared.showMemory
     private var lastShowHeavyApps = AppSettings.shared.showHeavyApps
@@ -38,6 +41,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let appItem = NSMenuItem()
         main.addItem(appItem)
         let appMenu = NSMenu()
+        let settingsItem = NSMenuItem(title: "设置…", action: #selector(openSettingsWindow), keyEquivalent: ",")
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 Duo View", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
 
@@ -116,6 +123,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                              name: NSWorkspace.screensDidSleepNotification, object: nil)
         wsCenter.addObserver(self, selector: #selector(screenDidWake),
                              name: NSWorkspace.screensDidWakeNotification, object: nil)
+        wsCenter.addObserver(self, selector: #selector(systemWillSleep),
+                             name: NSWorkspace.willSleepNotification, object: nil)
+        wsCenter.addObserver(self, selector: #selector(systemDidWake),
+                             name: NSWorkspace.didWakeNotification, object: nil)
+        wsCenter.addObserver(self, selector: #selector(sessionDidResign),
+                             name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        wsCenter.addObserver(self, selector: #selector(sessionDidBecomeActive),
+                             name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
         playLaunchAnimation()
     }
 
@@ -123,16 +138,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         AppSettings.shared.refreshLaunchAtLoginStatus()
     }
 
-    @objc private func screenDidSleep() {
-        meter.setPaused(true)
-        monitor.setPaused(true)
-        EnergyMonitor.shared.setPaused(true)
+    @objc private func screenDidSleep() { updateSleepReason(.screen, active: true) }
+    @objc private func screenDidWake() { updateSleepReason(.screen, active: false) }
+    @objc private func systemWillSleep() { updateSleepReason(.system, active: true) }
+    @objc private func systemDidWake() {
+        sleepReasons.remove(.system)
+        sleepReasons.remove(.screen)
+        applySuspensionState()
+    }
+    @objc private func sessionDidResign() { updateSleepReason(.session, active: true) }
+    @objc private func sessionDidBecomeActive() { updateSleepReason(.session, active: false) }
+
+    private func updateSleepReason(_ reason: SleepReason, active: Bool) {
+        let wasSuspended = isSuspended
+        if active { sleepReasons.insert(reason) } else { sleepReasons.remove(reason) }
+        guard isSuspended != wasSuspended else { return }
+        applySuspensionState()
     }
 
-    @objc private func screenDidWake() {
-        meter.setPaused(false)
-        monitor.setPaused(false)
-        EnergyMonitor.shared.setPaused(false)
+    private func applySuspensionState() {
+        if isSuspended {
+            cancelAnimationsForSleep()
+        }
+        meter.setPaused(isSuspended)
+        monitor.setPaused(isSuspended)
+        EnergyMonitor.shared.setPaused(isSuspended)
+    }
+
+    private func cancelAnimationsForSleep() {
+        flashTimer?.invalidate()
+        flashTimer = nil
+        flash = nil
+        if launchTimer != nil || launch != nil {
+            launchTimer?.invalidate()
+            launchTimer = nil
+            launch = nil
+            meter.revealCPU()
+            meter.revealMemory()
+        }
+        drawIcon(monitor.snapshot)
     }
 
     // MARK: - Menus & windows
@@ -162,25 +206,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func openSettingsWindow() {
-        AppSettings.shared.refreshLaunchAtLoginStatus()
-        if settingsWindowController == nil {
-            var view = SettingsPanelView(colorEditingState: colorEditingState)
-            view.onPickColor = { [weak self] keyPath in self?.pickColor(keyPath) }
-            view.onResetColor = { [weak self] keyPath in self?.resetColor(keyPath) }
-            let hosting = NSHostingController(rootView: view)
-            let window = NSWindow(contentViewController: hosting)
-            window.title = "Duo View 设置"
-            window.styleMask = [.titled, .closable, .miniaturizable]
-            window.isReleasedWhenClosed = false
-            window.delegate = self
-            window.center()
-            window.setFrameAutosaveName("DuoViewSettingsWindow")
-            let controller = NSWindowController(window: window)
-            settingsWindowController = controller
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            AppSettings.shared.refreshLaunchAtLoginStatus()
+            if self.settingsWindowController == nil {
+                var view = SettingsPanelView(colorEditingState: self.colorEditingState)
+                view.onPickColor = { [weak self] keyPath in self?.pickColor(keyPath) }
+                view.onResetColor = { [weak self] keyPath in self?.resetColor(keyPath) }
+                let hosting = NSHostingController(rootView: view)
+                let window = NSWindow(contentViewController: hosting)
+                window.title = "Duo View 设置"
+                window.styleMask = [.titled, .closable, .miniaturizable]
+                window.isReleasedWhenClosed = false
+                window.delegate = self
+                window.center()
+                window.setFrameAutosaveName("DuoViewSettingsWindow")
+                self.settingsWindowController = NSWindowController(window: window)
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            self.settingsWindowController?.showWindow(nil)
+            self.settingsWindowController?.window?.makeKeyAndOrderFront(nil)
         }
-        settingsWindowController?.showWindow(nil)
-        settingsWindowController?.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     @objc private func openAboutWindow() {
@@ -239,6 +285,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var settingsWindowController: NSWindowController?
 
     func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              window === settingsWindowController?.window else { return }
+        stopPickingColor()
+    }
+
+    func windowWillMiniaturize(_ notification: Notification) {
         guard let window = notification.object as? NSWindow,
               window === settingsWindowController?.window else { return }
         stopPickingColor()
@@ -369,6 +421,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// Springs the device symbol in with a small bounce, holds it, then eases back to Wi-Fi.
     private func showConnected(_ symbol: String) {
+        guard !isSuspended else { return }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            flashTimer?.invalidate()
+            flash = DeviceFlash(symbol: symbol, amount: 1)
+            drawIcon(monitor.snapshot)
+            let timer = Timer(timeInterval: 1.5, repeats: false) { [weak self] _ in
+                guard let self else { return }
+                self.flashTimer = nil
+                self.flash = nil
+                self.drawIcon(self.monitor.snapshot)
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            flashTimer = timer
+            return
+        }
         let settle = 0.8, leave = 2.1, end = 2.5
         let start = ProcessInfo.processInfo.systemUptime
         flashTimer?.invalidate()

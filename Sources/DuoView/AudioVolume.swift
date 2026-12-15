@@ -49,9 +49,9 @@ final class AudioVolume {
     }
 
     init() {
-        registerSystemListeners()
         queue.async { [weak self] in
             guard let self else { return }
+            self.registerSystemListeners()
             self.reconcileObservedDevice()
             self.refreshState()
         }
@@ -201,19 +201,32 @@ final class AudioVolume {
             .filter { hasProperty(device, $0) }
     }
 
-    private static func volumeTargets(for device: AudioObjectID) -> [AudioObjectPropertyAddress] {
+    private static func volumeTargetGroups(for device: AudioObjectID) -> [[AudioObjectPropertyAddress]] {
         guard device != kAudioObjectUnknown else { return [] }
-        if hasProperty(device, volumeAddress) { return [volumeAddress] }
-
+        var groups: [[AudioObjectPropertyAddress]] = []
+        if hasProperty(device, volumeAddress) { groups.append([volumeAddress]) }
         let main = volumeScalarAddress(kAudioObjectPropertyElementMain)
-        if hasProperty(device, main) { return [main] }
-
+        if hasProperty(device, main) { groups.append([main]) }
         let rawElements = preferredStereoElements(device) ?? [1, 2]
         var seen = Set<UInt32>()
         let uniqueElements = rawElements.filter { seen.insert($0).inserted }
-        return uniqueElements
-            .map { volumeScalarAddress($0) }
-            .filter { hasProperty(device, $0) }
+        let stereo = uniqueElements.map(volumeScalarAddress).filter { hasProperty(device, $0) }
+        if !stereo.isEmpty { groups.append(stereo) }
+        return groups
+    }
+
+    private static func volumeTargets(for device: AudioObjectID) -> [AudioObjectPropertyAddress] {
+        volumeTargetGroups(for: device).flatMap { $0 }
+    }
+
+    private static func readFloatProperty(_ device: AudioObjectID,
+                                          _ address: AudioObjectPropertyAddress) -> Double? {
+        var mutable = address
+        var value = Float32(0)
+        var size = UInt32(MemoryLayout<Float32>.size)
+        guard AudioObjectGetPropertyData(device, &mutable, 0, nil, &size, &value) == noErr,
+              size == MemoryLayout<Float32>.size, value.isFinite else { return nil }
+        return Double(min(max(value, 0), 1))
     }
 
     private func removeDeviceListeners() {
@@ -309,18 +322,12 @@ final class AudioVolume {
         }
 
         var level: Double?
-        var values: [Double] = []
-        for address in Self.volumeTargets(for: device) {
-            var mutable = address
-            var value = Float32(0)
-            var size = UInt32(MemoryLayout<Float32>.size)
-            if AudioObjectGetPropertyData(device, &mutable, 0, nil, &size, &value) == noErr,
-               size == MemoryLayout<Float32>.size, value.isFinite {
-                values.append(Double(min(max(value, 0), 1)))
+        for group in Self.volumeTargetGroups(for: device) {
+            let values = group.compactMap { Self.readFloatProperty(device, $0) }
+            if let maxValue = values.max() {
+                level = maxValue
+                break
             }
-        }
-        if !values.isEmpty {
-            level = values.reduce(0, +) / Double(values.count)
         }
 
         var muted = false

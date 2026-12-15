@@ -327,7 +327,7 @@ enum StatusIcon {
     private static func drawNetwork(_ network: NetworkDisplay, ink: NSColor, dim: CGFloat, launch: LaunchAnimation?) {
         switch network {
         case .ethernet:
-            drawEthernet(ink: ink)
+            drawEthernet(ink: ink, launch: launch)
         case .hotspot:
             drawHotspot(ink: ink, dim: dim, launch: launch)
         case .off, .disconnected, .connected:
@@ -390,15 +390,27 @@ enum StatusIcon {
             drawWiFi(.connected(bars: nil), ink: ink, dim: dim, launch: launch)
             return
         }
-        let scale = min(10.5 / symbol.size.width, 9.2 / symbol.size.height)
+        let amount = min(max(launch?.wifi(1) ?? 1, 0), 1)
+        guard amount > 0 else { return }
+        let scale = min(10.5 / symbol.size.width, 9.2 / symbol.size.height) * (0.3 + 0.7 * amount)
         let size = NSSize(width: symbol.size.width * scale, height: symbol.size.height * scale)
         symbol.draw(in: NSRect(x: center.x - size.width / 2,
                                y: center.y - size.height / 2,
                                width: size.width, height: size.height),
-                    from: .zero, operation: .sourceOver, fraction: 1)
+                    from: .zero, operation: .sourceOver, fraction: amount)
     }
 
-    private static func drawEthernet(ink: NSColor) {
+    private static func drawEthernet(ink: NSColor, launch: LaunchAnimation?) {
+        let amount = min(max(launch?.wifi(1) ?? 1, 0), 1)
+        guard amount > 0 else { return }
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        let scale = 0.3 + 0.7 * amount
+        ctx.translateBy(x: center.x, y: center.y)
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: -center.x, y: -center.y)
+        ctx.setAlpha(amount)
         let chevrons: [[NSPoint]] = [
             [NSPoint(x: 7.8001, y: 11.0595), NSPoint(x: 5.7406, y: 9.0), NSPoint(x: 7.8001, y: 6.9405)],
             [NSPoint(x: 12.1999, y: 11.0595), NSPoint(x: 14.2594, y: 9.0), NSPoint(x: 12.1999, y: 6.9405)]

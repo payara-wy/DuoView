@@ -83,6 +83,7 @@ final class SystemMonitor: ObservableObject {
     private var lastValidRSSI: (value: Int, uptime: TimeInterval)?
     private var latest = Snapshot()
     private var timer: Timer?
+    private var isPaused = false
 
     init() {
         audio.onChange = { [weak self] in
@@ -127,10 +128,18 @@ final class SystemMonitor: ObservableObject {
         if paused {
             timer?.invalidate()
             timer = nil
-            sampleQueue.async { [weak self] in self?.lastValidRSSI = nil }
+            sampleQueue.async { [weak self] in
+                guard let self else { return }
+                self.isPaused = true
+                self.lastValidRSSI = nil
+            }
         } else {
             guard timer == nil else { return }
-            refresh()
+            sampleQueue.async { [weak self] in
+                guard let self else { return }
+                self.isPaused = false
+                self.refreshOnQueue()
+            }
             let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
             timer.tolerance = 0.4
             RunLoop.main.add(timer, forMode: .common)
@@ -150,6 +159,7 @@ final class SystemMonitor: ObservableObject {
     }
 
     private func refreshAudioOnQueue() {
+        guard !isPaused else { return }
         var next = latest
         let audioState = audio.snapshot
         next.volume = audioState.level
@@ -159,6 +169,7 @@ final class SystemMonitor: ObservableObject {
     }
 
     private func refreshNetworkOnQueue() {
+        guard !isPaused else { return }
         var next = latest
         next.network = readNetwork()
         publishIfChanged(next)
@@ -192,6 +203,7 @@ final class SystemMonitor: ObservableObject {
 
     private func readNetwork() -> NetworkDisplay {
         if let pathInfo, pathInfo.satisfied, pathInfo.wired {
+            lastValidRSSI = nil
             return .ethernet
         }
         guard let interface = CWWiFiClient.shared().interface() else { return .off }

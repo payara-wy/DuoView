@@ -27,7 +27,14 @@ final class EnergyMonitor {
     private struct CollectedSample {
         let cpuTimestamp: UInt64
         let windowTimestamp: UInt64
-        let ticks: [pid_t: (owner: pid_t, user: UInt64, sys: UInt64)]
+        let ticks: [ProcessKey: (owner: pid_t, user: UInt64, sys: UInt64)]
+    }
+
+    private struct RetiredSegment {
+        let startCPU: UInt64
+        let endCPU: UInt64
+        let windowTimestamp: UInt64
+        let cpuTicks: UInt64
     }
 
     private struct OwnerAggregate {
@@ -56,9 +63,9 @@ final class EnergyMonitor {
     private static let bsdInfoSize = Int32(MemoryLayout<proc_bsdinfo>.size)
 
     /// Per-process ticks recorded by the background timer; old samples fall out of the window.
-    private var history: [pid_t: [Sample]] = [:]
+    private var history: [ProcessKey: [Sample]] = [:]
     /// Deltas from helpers that exited inside the window, retained until the window expires.
-    private var retiredDeltas: [pid_t: [(windowTimestamp: UInt64, cpuTicks: UInt64)]] = [:]
+    private var retiredDeltas: [pid_t: [RetiredSegment]] = [:]
     /// Stable PID ownership cache keyed by process start time to survive PID reuse.
     private var ownerCache: [ProcessKey: pid_t] = [:]
     private let sampleQueue = DispatchQueue(label: "DuoView.EnergyMonitor", qos: .utility)
@@ -140,25 +147,24 @@ final class EnergyMonitor {
             guard samples.count >= 2,
                   let first = samples.first,
                   let last = samples.last,
-                  last.cpuTimestamp > first.cpuTimestamp else { continue }
-            guard last.user >= first.user, last.sys >= first.sys else { continue }
-            let dUser = last.user - first.user
-            let dSys = last.sys - first.sys
-            guard dUser > 0 || dSys > 0 else { continue }
+                  last.cpuTimestamp > first.cpuTimestamp,
+                  last.user >= first.user, last.sys >= first.sys else { continue }
             let owner = last.owner
             var aggregate = byOwner[owner] ?? OwnerAggregate(timestamp: first.cpuTimestamp)
-            aggregate.cpuTicks &+= dUser + dSys
             aggregate.minStart = min(aggregate.minStart, first.cpuTimestamp)
             aggregate.maxEnd = max(aggregate.maxEnd, last.cpuTimestamp)
+            aggregate.cpuTicks &+= (last.user - first.user) &+ (last.sys - first.sys)
             byOwner[owner] = aggregate
         }
 
-        for (owner, deltas) in retiredDeltas {
-            let ticks = deltas.reduce(UInt64(0)) { $0 &+ $1.cpuTicks }
-            guard ticks > 0 else { continue }
-            var aggregate = byOwner[owner] ?? OwnerAggregate(timestamp: cutoff)
-            aggregate.cpuTicks &+= ticks
-            byOwner[owner] = aggregate
+        for (owner, segments) in retiredDeltas {
+            for segment in segments where segment.endCPU > segment.startCPU && segment.cpuTicks > 0 {
+                var aggregate = byOwner[owner] ?? OwnerAggregate(timestamp: segment.startCPU)
+                aggregate.minStart = min(aggregate.minStart, segment.startCPU)
+                aggregate.maxEnd = max(aggregate.maxEnd, segment.endCPU)
+                aggregate.cpuTicks &+= segment.cpuTicks
+                byOwner[owner] = aggregate
+            }
         }
 
         var candidates: [(pid: pid_t, name: String, load: Double)] = []
@@ -189,7 +195,7 @@ final class EnergyMonitor {
                   let name = app.localizedName, !name.isEmpty,
                   let bundlePath = app.bundleURL?.path else { return nil }
             return (app.processIdentifier, bundlePath + "/")
-        }
+        }.sorted { $0.bundlePrefix.count > $1.bundlePrefix.count }
 
         sampleQueue.async { [weak self] in
             guard let self else { return }
@@ -267,50 +273,63 @@ final class EnergyMonitor {
             return nil
         }
 
-        var current: [pid_t: (owner: pid_t, user: UInt64, sys: UInt64)] = [:]
-        for pid in ppidOf.keys {
+        var current: [ProcessKey: (owner: pid_t, user: UInt64, sys: UInt64)] = [:]
+        for (pid, key) in keyOf {
             guard let ownerPID = owner(for: pid) else { continue }
             var info = proc_taskinfo()
             let r = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, Self.taskInfoSize)
             guard r == Self.taskInfoSize else { continue }
-            current[pid] = (ownerPID, info.pti_total_user, info.pti_total_system)
+            current[key] = (ownerPID, info.pti_total_user, info.pti_total_system)
         }
         ownerCache = ownerCache.filter { activeKeys.contains($0.key) }
         return CollectedSample(cpuTimestamp: cpuNow, windowTimestamp: windowNow, ticks: current)
     }
 
     private func mergeSample(cpuNow: UInt64, windowNow: UInt64,
-                             current: [pid_t: (owner: pid_t, user: UInt64, sys: UInt64)]) {
+                             current: [ProcessKey: (owner: pid_t, user: UInt64, sys: UInt64)]) {
         let cutoff = Self.cutoff(windowNow: windowNow)
-        for (pid, ticks) in current {
-            var samples = history[pid] ?? []
+        for (key, ticks) in current {
+            var samples = history[key] ?? []
             samples.removeAll { $0.windowTimestamp < cutoff }
             if let last = samples.last, ticks.user < last.user || ticks.sys < last.sys {
-                samples.removeAll(keepingCapacity: true) // PID reused or counters reset
+                samples.removeAll(keepingCapacity: true)
             }
             samples.append(Sample(cpuTimestamp: cpuNow, windowTimestamp: windowNow,
                                   owner: ticks.owner, user: ticks.user, sys: ticks.sys))
-            history[pid] = samples.isEmpty ? nil : samples
+            history[key] = samples.isEmpty ? nil : samples
         }
-        let currentPIDs = Set(current.keys)
-        let exited = history.keys.filter { !currentPIDs.contains($0) }
-        for pid in exited {
-            if let samples = history[pid], samples.count >= 2,
-               let first = samples.first, let last = samples.last,
-               last.user >= first.user, last.sys >= first.sys {
-                let ticks = (last.user - first.user) &+ (last.sys - first.sys)
-                if ticks > 0 {
-                    retiredDeltas[last.owner, default: []].append((last.windowTimestamp, ticks))
+
+        let currentKeys = Set(current.keys)
+        let exited = history.keys.filter { !currentKeys.contains($0) }
+        for key in exited {
+            if let raw = history[key] {
+                let samples = raw.filter { $0.windowTimestamp >= cutoff }
+                if samples.count >= 2 {
+                    for i in 0..<(samples.count - 1) {
+                        let prev = samples[i]
+                        let next = samples[i + 1]
+                        guard next.cpuTimestamp > prev.cpuTimestamp,
+                              next.user >= prev.user, next.sys >= prev.sys else { continue }
+                        let ticks = (next.user - prev.user) &+ (next.sys - prev.sys)
+                        if ticks > 0 {
+                            retiredDeltas[next.owner, default: []].append(
+                                RetiredSegment(startCPU: prev.cpuTimestamp,
+                                               endCPU: next.cpuTimestamp,
+                                               windowTimestamp: next.windowTimestamp,
+                                               cpuTicks: ticks)
+                            )
+                        }
+                    }
                 }
             }
-            history[pid] = nil
+            history[key] = nil
         }
         pruneRetired(before: cutoff)
     }
 
     private func pruneRetired(before cutoff: UInt64) {
-        for (owner, deltas) in retiredDeltas {
-            let kept = deltas.filter { $0.windowTimestamp >= cutoff }
+        for (owner, segments) in retiredDeltas {
+            let kept = segments.filter { $0.windowTimestamp >= cutoff }
             if kept.isEmpty {
                 retiredDeltas[owner] = nil
             } else {
