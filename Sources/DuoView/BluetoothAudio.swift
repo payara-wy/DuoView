@@ -103,8 +103,14 @@ final class BluetoothAudio {
                 known = Set(current.keys)
                 queue.asyncAfter(deadline: deadline) { [weak self] in
                     guard let self, self.knownInitGeneration == generation else { return }
-                    self.suppressConnectUntil = nil
-                    self.hasInitializedKnown = true
+                    if let refreshed = self.connected() {
+                        self.known = Set(refreshed.keys)
+                        self.suppressConnectUntil = nil
+                        self.hasInitializedKnown = true
+                    } else {
+                        self.suppressConnectUntil = nil
+                        self.attemptKnownInitialization(generation: generation, attempt: 0)
+                    }
                 }
             } else {
                 suppressConnectUntil = nil
@@ -127,9 +133,8 @@ final class BluetoothAudio {
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.registerSystemListeners()
-            if self.listenerRetryAttempts == 0 && !self.hasInitializedKnown, let initial = self.connected() {
-                self.known = Set(initial.keys)
-                self.hasInitializedKnown = true
+            if self.listenerRetryAttempts == 0 && !self.hasInitializedKnown {
+                self.startKnownInitialization()
             }
         }
     }

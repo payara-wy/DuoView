@@ -16,12 +16,19 @@ notarize_submit() {
   local artifact="$1"
   local args=(submit "$artifact" --keychain-profile "$NOTARY_PROFILE" --wait --timeout "${NOTARY_TIMEOUT:-30m}" --output-format json)
   if [[ -n "${NOTARY_KEYCHAIN:-}" ]]; then args+=(--keychain "$NOTARY_KEYCHAIN"); fi
-  local output status submission_id
-  if ! output=$(xcrun notarytool "${args[@]}" 2>&1); then
+  local output status submission_id err_file
+  err_file=$(mktemp)
+  if ! output=$(xcrun notarytool "${args[@]}" 2>"$err_file"); then
+    cat "$err_file" >&2
+    rm -f "$err_file"
     printf '%s\n' "$output" >&2
     echo "error: notarytool failed for $artifact" >&2
     exit 1
   fi
+  if [[ -s "$err_file" ]]; then
+    cat "$err_file" >&2
+  fi
+  rm -f "$err_file"
   printf '%s\n' "$output"
   status=$(printf '%s\n' "$output" | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin).get("status", ""))' 2>/dev/null || true)
   submission_id=$(printf '%s\n' "$output" | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin).get("id", ""))' 2>/dev/null || true)

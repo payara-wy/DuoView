@@ -220,7 +220,9 @@ final class SystemMonitor: ObservableObject {
             lastValidRSSI = nil
             return .off
         }
-        guard interface.serviceActive() else {
+        guard interface.serviceActive(),
+              interface.wlanChannel() != nil,
+              interface.activePHYMode() != .modeNone else {
             lastValidRSSI = nil
             return .disconnected
         }

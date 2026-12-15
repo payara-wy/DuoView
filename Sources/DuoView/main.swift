@@ -16,7 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let meter = ActivityMeter()
     private let iconView = StatusIconView()
     private let bluetooth = BluetoothAudio()
-    private var flashTimer: Timer?
+    private var flashTimer: DispatchSourceTimer?
     private var launchTimer: Timer?
     private var flash: DeviceFlash?
     private var launch: LaunchAnimation?
@@ -171,7 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func cancelAnimationsForSleep() {
-        flashTimer?.invalidate()
+        flashTimer?.cancel()
         flashTimer = nil
         flash = nil
         if launchTimer != nil || launch != nil {
@@ -418,7 +418,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         stopPickingColor(hidePanel: false)
-        flashTimer?.invalidate()
+        flashTimer?.cancel()
         flashTimer = nil
         launchTimer?.invalidate()
         launchTimer = nil
@@ -430,40 +430,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Springs the device symbol in with a small bounce, holds it, then eases back to Wi-Fi.
     private func showConnected(_ symbol: String) {
         guard !isSuspended else { return }
+        flashTimer?.cancel()
+        flashTimer = nil
+
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            flashTimer?.invalidate()
             flash = DeviceFlash(symbol: symbol, amount: 1)
             drawIcon(monitor.snapshot)
-            let timer = Timer(timeInterval: 1.5, repeats: false) { [weak self] _ in
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now() + 1.5, leeway: .milliseconds(20))
+            timer.setEventHandler { [weak self] in
                 guard let self else { return }
+                self.flashTimer?.cancel()
                 self.flashTimer = nil
                 self.flash = nil
                 self.drawIcon(self.monitor.snapshot)
             }
-            RunLoop.main.add(timer, forMode: .common)
             flashTimer = timer
+            timer.resume()
             return
         }
+
         let settle = 0.8, leave = 2.1, end = 2.5
+        let frameInterval: DispatchTimeInterval = .nanoseconds(16_666_667)
         let start = ProcessInfo.processInfo.systemUptime
-        flashTimer?.invalidate()
         var isResting = false
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
-            guard let self else { return timer.invalidate() }
+
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: frameInterval, leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self, weak timer] in
+            guard let self, let timer else { return }
             let t = ProcessInfo.processInfo.systemUptime - start
             if t >= end {
-                timer.invalidate()
+                timer.cancel()
                 self.flashTimer = nil
                 self.flash = nil
             } else if t >= leave {
+                if isResting {
+                    isResting = false
+                    timer.schedule(deadline: .now() + frameInterval, repeating: frameInterval, leeway: .milliseconds(2))
+                }
                 let p = (t - leave) / (end - leave)
-                let eased = p * p * p // starts slowly, then speeds away
+                let eased = p * p * p
                 self.flash = DeviceFlash(symbol: symbol, amount: 1 - eased, scale: 1 - 0.5 * eased)
             } else if t >= settle {
-                if isResting { return } // nothing changes during the hold
+                if isResting { return }
                 isResting = true
                 self.flash = DeviceFlash(symbol: symbol, amount: 1)
-                timer.fireDate = Date().addingTimeInterval(max(0, leave - t))
+                timer.schedule(deadline: .now() + max(0, leave - t), repeating: .never, leeway: .milliseconds(5))
             } else {
                 let spring = 1 - exp(-8 * t) * cos(13 * t)
                 self.flash = DeviceFlash(symbol: symbol, amount: 1 - pow(1 - min(t / 0.25, 1), 3),
@@ -471,8 +484,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             self.drawIcon(self.monitor.snapshot)
         }
-        RunLoop.main.add(timer, forMode: .common)
         flashTimer = timer
+        timer.resume()
     }
 }
 

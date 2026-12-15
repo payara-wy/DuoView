@@ -33,6 +33,20 @@ final class AppSettings: ObservableObject {
         return min(max(value, dimOpacityRange.lowerBound), dimOpacityRange.upperBound)
     }
 
+    /// Resolves to white in dark appearances and black in light appearances.
+    private static let defaultMenuBarColor = Color(nsColor: NSColor(name: nil) { appearance in
+        let darkNames: [NSAppearance.Name] = [
+            .darkAqua, .vibrantDark,
+            .accessibilityHighContrastDarkAqua, .accessibilityHighContrastVibrantDark
+        ]
+        let lightNames: [NSAppearance.Name] = [
+            .aqua, .vibrantLight,
+            .accessibilityHighContrastAqua, .accessibilityHighContrastVibrantLight
+        ]
+        let match = appearance.bestMatch(from: darkNames + lightNames)
+        return (match.map { darkNames.contains($0) } ?? false) ? .white : .black
+    })
+
     /// What a color row shows and what "恢复默认" returns to.
     static func defaultColor(for keyPath: WritableKeyPath<AppSettings, Color?>) -> Color {
         switch keyPath {
@@ -41,7 +55,7 @@ final class AppSettings: ObservableObject {
         case \.batteryLowColor: return defaultLowColor
         case \.batteryCriticalColor: return defaultCriticalColor
         case \.bluetoothVolumeColor: return defaultBluetoothVolumeColor
-        default: return .black
+        default: return defaultMenuBarColor
         }
     }
 
@@ -204,7 +218,11 @@ final class AppSettings: ObservableObject {
             launchAtLogin = Self.isRegistered(status)
             let nsError = error as NSError
             if nsError.domain == "SMAppServiceErrorDomain" && nsError.code == 1 {
-                launchAtLoginError = "系统拒绝了开机自启动请求，请确认应用位于“应用程序”目录，并在“系统设置 › 通用 › 登录项”中允许 Duo View。"
+                if enabled {
+                    launchAtLoginError = "系统拒绝了开机自启动请求，请确认应用位于“应用程序”目录，并在“系统设置 › 通用 › 登录项”中允许 Duo View。"
+                } else {
+                    launchAtLoginError = "系统拒绝了关闭开机自启动请求，请在“系统设置 › 通用 › 登录项”中手动关闭或移除 Duo View。"
+                }
             } else {
                 launchAtLoginError = "无法更新开机自启动：\(error.localizedDescription)"
             }

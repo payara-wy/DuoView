@@ -93,10 +93,7 @@ enum StatusIcon {
 
     struct BarGeometry {
         let kind: BarKind
-        let x: CGFloat
-        let bottom: CGFloat
-        let width: CGFloat
-        let height: CGFloat
+        let rect: NSRect
     }
 
     /// Single-layer renderer: draws the entire icon + bars once in crisp vector coordinates.
@@ -125,7 +122,7 @@ enum StatusIcon {
         let circleRect = NSRect(x: originX, y: originY, width: displaySize, height: displaySize)
         let bars = barGeometries(originX: originX, showCPU: showCPU, showMemory: showMemory, in: view)
         let barsRect = bars.reduce(NSRect.null) { partial, g in
-            partial.union(NSRect(x: g.x, y: g.bottom, width: g.width, height: g.height))
+            partial.union(g.rect)
         }
         let drawCircle = dirtyRect == nil || dirtyRect!.intersects(circleRect)
         let drawBarArea = !bars.isEmpty && (dirtyRect == nil || dirtyRect!.intersects(barsRect))
@@ -196,11 +193,19 @@ enum StatusIcon {
         var x = originX + displaySize + ActivityMeter.leading
         var result: [BarGeometry] = []
         if showCPU {
-            result.append(BarGeometry(kind: .cpu, x: x, bottom: bottom, width: barWidth, height: barHeight))
+            let rect = view.backingAlignedRect(
+                NSRect(x: x, y: bottom, width: barWidth, height: barHeight),
+                options: .alignAllEdgesNearest
+            )
+            result.append(BarGeometry(kind: .cpu, rect: rect))
             x += barWidth + ActivityMeter.gap
         }
         if showMemory {
-            result.append(BarGeometry(kind: .memory, x: x, bottom: bottom, width: barWidth, height: barHeight))
+            let rect = view.backingAlignedRect(
+                NSRect(x: x, y: bottom, width: barWidth, height: barHeight),
+                options: .alignAllEdgesNearest
+            )
+            result.append(BarGeometry(kind: .memory, rect: rect))
         }
         return result
     }
@@ -232,10 +237,7 @@ enum StatusIcon {
             } else {
                 clamped = 0
             }
-            let trackRect = view.backingAlignedRect(
-                NSRect(x: g.x, y: g.bottom, width: g.width, height: g.height),
-                options: .alignAllEdgesNearest
-            )
+            let trackRect = g.rect
             let radius = trackRect.width / 2
             let capsule = NSBezierPath(roundedRect: trackRect, xRadius: radius, yRadius: radius)
 
@@ -687,7 +689,7 @@ final class StatusIconView: NSView {
             let barsRect = StatusIcon.barGeometries(originX: originX, showCPU: showCPU,
                                                     showMemory: showMemory, in: self)
                 .reduce(NSRect.null) { partial, g in
-                    partial.union(NSRect(x: g.x, y: g.bottom, width: g.width, height: g.height))
+                    partial.union(g.rect)
                 }
             if !barsRect.isNull { setNeedsDisplay(barsRect) }
         }

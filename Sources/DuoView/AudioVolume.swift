@@ -435,8 +435,8 @@ final class AudioVolume {
                 }
                 if muteValue == 0 { allMuted = false }
             }
-            if allReadable {
-                muted = allMuted
+            if allReadable && allMuted {
+                muted = true
                 break
             }
         }

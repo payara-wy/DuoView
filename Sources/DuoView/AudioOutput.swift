@@ -60,12 +60,12 @@ struct AudioOutput: Identifiable, Equatable {
     static func canBeDefaultOutput(_ device: AudioObjectID) -> Bool? {
         guard let value = number(device, kAudioDevicePropertyDeviceCanBeDefaultDevice,
                                  kAudioObjectPropertyScopeOutput) else { return nil }
-        return value == 1
+        return value != 0
     }
 
     static func isHiddenOutput(_ device: AudioObjectID) -> Bool? {
         guard let value = number(device, kAudioDevicePropertyIsHidden) else { return nil }
-        return value == 1
+        return value != 0
     }
 
     /// Every device macOS accepts as the default output. Returns nil when CoreAudio
