@@ -1,0 +1,124 @@
+import SwiftUI
+
+/// The right-click settings panel: which sections the left-click panel shows,
+/// CPU/memory bar visibility, and the icon colors (default: follow the menu bar).
+struct SettingsPanelView: View {
+    @ObservedObject var settings = AppSettings.shared
+    /// Set by the AppDelegate so the row can ask it to open the system color panel.
+    var onPickColor: ((WritableKeyPath<AppSettings, Color?>) -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            launchSection
+            Divider()
+            panelContentSection
+            Divider()
+            barsSection
+            Divider()
+            colorsSection
+        }
+        .frame(width: 300)
+    }
+
+    // MARK: - Left-click content
+
+    private var panelContentSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("弹窗内容").font(.headline).foregroundStyle(.secondary)
+            toggle("电源方式", $settings.showPowerSource)
+            toggle("大量能耗 App", $settings.showHeavyApps)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    // MARK: - Bars
+
+    private var barsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("图标条").font(.headline).foregroundStyle(.secondary)
+            toggle("显示 CPU 条", $settings.showCPU)
+            toggle("显示内存条", $settings.showMemory)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    // MARK: - Launch at login
+
+    private var launchSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("启动").font(.headline).foregroundStyle(.secondary)
+            toggle("开机自启动", $settings.launchAtLogin)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    // MARK: - Colors
+
+    private var colorsSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("色彩").font(.headline).foregroundStyle(.secondary)
+            colorRow("电池", keyPath: \.batteryColor)
+            colorRow("电量<=20", keyPath: \.batteryCriticalColor, indent: true)
+            colorRow("低电量模式或电量<=40%", keyPath: \.batteryLowColor, indent: true)
+            colorHeader("电源适配器")
+            colorRow("优化充电或仅供电", keyPath: \.batteryPluggedInColor, indent: true)
+            colorRow("充电中", keyPath: \.batteryChargingColor, indent: true)
+            colorHeader("音量")
+            colorRow("系统音量", keyPath: \.volumeColor, indent: true)
+            colorRow("蓝牙音量", keyPath: \.bluetoothVolumeColor, indent: true)
+            colorRow("CPU", keyPath: \.cpuColor)
+            colorRow("内存", keyPath: \.memoryColor)
+            Text("注：饱和度 < 0.1 的色彩，将被默认重置为[黑/白]。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 6)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    private func toggle(_ title: String, _ value: Binding<Bool>) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Toggle("", isOn: value).toggleStyle(.switch).controlSize(.small).labelsHidden()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func colorHeader(_ title: String) -> some View {
+        Text(title).padding(.vertical, 4).padding(.top, 2)
+    }
+
+    private func colorRow(_ title: String, keyPath: WritableKeyPath<AppSettings, Color?>,
+                          indent: Bool = false) -> some View {
+        HStack(spacing: 8) {
+            Text(title).foregroundStyle(indent ? .secondary : .primary)
+            Spacer()
+            if settings[keyPath: keyPath] != nil {
+                Button {
+                    settings.setColor(keyPath, to: nil)
+                } label: {
+                    Image(systemName: "arrow.counterclockwise").font(.caption)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("恢复默认")
+            }
+            // A swatch showing the current color; tapping it opens the system color panel.
+            Button {
+                onPickColor?(keyPath)
+            } label: {
+                let color = settings[keyPath: keyPath] ?? AppSettings.defaultColor(for: keyPath)
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(color)
+                    .frame(width: 26, height: 18)
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.leading, indent ? 14 : 0)
+        .padding(.vertical, 4)
+    }
+}
