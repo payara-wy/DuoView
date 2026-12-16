@@ -97,9 +97,10 @@ def png(svg, out, px, tmp, chrome):
 
 def main():
     ICNS.parent.mkdir(parents=True, exist_ok=True)
-    chrome = os.environ.get("CHROME_BIN") or "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    if not (pathlib.Path(chrome).is_file() or shutil.which(chrome)):
-        raise SystemExit(f"Google Chrome not found at {chrome}")
+    chrome_input = os.environ.get("CHROME_BIN") or "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    chrome = shutil.which(chrome_input)
+    if not chrome:
+        raise SystemExit(f"Executable Google Chrome not found at {chrome_input}")
     if shutil.which("sips") is None:
         raise SystemExit("sips not found in PATH")
     if shutil.which("iconutil") is None:

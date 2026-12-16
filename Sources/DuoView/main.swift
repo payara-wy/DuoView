@@ -216,12 +216,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: - Menus & windows
 
     private func makeBatteryMenu() -> NSMenu {
-        let view = BatteryPanelView(snapshot: monitor.snapshot)
-        let menu = makeMenu(view, width: BatteryPanelView.panelWidth)
-        let settings = NSMenuItem(title: monitor.snapshot.battery == nil ? "系统电源设置…" : "电池设置…",
-                                  action: #selector(openBatterySettings), keyEquivalent: "")
-        settings.target = self
-        menu.addItem(settings)
+        let settings = AppSettings.shared
+        let menu: NSMenu
+        if settings.showPowerSource || settings.showHeavyApps {
+            let view = BatteryPanelView(snapshot: monitor.snapshot)
+            menu = makeMenu(view, width: BatteryPanelView.panelWidth)
+        } else {
+            menu = NSMenu()
+            menu.autoenablesItems = false
+        }
+        let item = NSMenuItem(title: monitor.snapshot.battery == nil ? "系统电源设置…" : "电池设置…",
+                              action: #selector(openBatterySettings), keyEquivalent: "")
+        item.target = self
+        menu.addItem(item)
         return menu
     }
 
@@ -323,6 +330,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func openAccessibilitySettingsMenu() -> Bool {
         guard statusItem.button != nil else { return false }
+        ensureAwakeOnInteraction()
         let menu = makeSettingsEntryMenu()
         statusItem.menu = menu
         statusItem.button?.performClick(nil)

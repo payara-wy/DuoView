@@ -94,8 +94,8 @@ private struct SmartChargeUIStateReader {
     typealias StateFn = @convention(c) (
         AnyObject, Selector,
         UnsafeMutablePointer<UInt>, UnsafeMutablePointer<UInt>,
-        UnsafeMutablePointer<Bool>, UnsafeMutablePointer<AnyObject?>
-    ) -> Bool
+        UnsafeMutablePointer<ObjCBool>, UnsafeMutablePointer<Unmanaged<AnyObject>?>?
+    ) -> ObjCBool
 
     private let client: AnyObject
     private let selector: Selector
@@ -107,41 +107,49 @@ private struct SmartChargeUIStateReader {
         let allocSel = NSSelectorFromString("alloc")
         let initSel = NSSelectorFromString("initWithClientName:")
         let stateSel = NSSelectorFromString("smartChargingUIState:chargeLimit:chargingOverrideAllowed:withError:")
+        #if arch(x86_64)
+        let expectedStateTypes = "c48@0:8^Q16^Q24^c32^@40"
+        #else
+        let expectedStateTypes = "B48@0:8^Q16^Q24^B32^@40"
+        #endif
         guard let allocMethod = class_getClassMethod(cls, allocSel),
               let initMethod = class_getInstanceMethod(cls, initSel),
               let stateMethod = class_getInstanceMethod(cls, stateSel),
               let initTypes = method_getTypeEncoding(initMethod),
               String(cString: initTypes) == "@24@0:8@16",
               let stateTypes = method_getTypeEncoding(stateMethod),
-              String(cString: stateTypes) == "B48@0:8^Q16^Q24^B32^@40" else { return nil }
+              String(cString: stateTypes) == expectedStateTypes else { return nil }
 
         let allocFn = unsafeBitCast(method_getImplementation(allocMethod),
-                                    to: (@convention(c) (AnyClass, Selector) -> AnyObject).self)
+                                    to: (@convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?).self)
         let initFn = unsafeBitCast(method_getImplementation(initMethod),
-                                   to: (@convention(c) (AnyObject, Selector, NSString) -> Unmanaged<AnyObject>).self)
-        let raw = allocFn(cls, allocSel)
-        client = initFn(raw, initSel, "DuoView" as NSString).takeRetainedValue()
+                                   to: (@convention(c) (Unmanaged<AnyObject>, Selector, NSString) -> Unmanaged<AnyObject>?).self)
+        guard let raw = allocFn(cls, allocSel),
+              let initialized = initFn(raw, initSel, "DuoView" as NSString) else { return nil }
+        client = initialized.takeRetainedValue()
         selector = stateSel
         stateFn = unsafeBitCast(method_getImplementation(stateMethod), to: StateFn.self)
     }
 
     func isCharging(level: Double) -> Bool? {
-        var state: UInt = 0
-        var chargeLimit: UInt = 0
-        var overrideAllowed = false
-        var error: AnyObject?
-        guard stateFn(client, selector, &state, &chargeLimit, &overrideAllowed, &error) else {
-            return nil
-        }
-        switch state {
-        case 1, 17:
-            return level < 0.999
-        case 2, 3, 4, 5, 9, 13, 18:
-            return true
-        case 6, 7, 8, 10, 11, 12, 14, 15, 16:
-            return false
-        default:
-            return nil
+        autoreleasepool {
+            var state: UInt = 0
+            var chargeLimit: UInt = 0
+            var overrideAllowed = ObjCBool(false)
+            var error: Unmanaged<AnyObject>?
+            guard stateFn(client, selector, &state, &chargeLimit, &overrideAllowed, &error).boolValue else {
+                return nil
+            }
+            switch state {
+            case 1, 17:
+                return level < 0.999
+            case 2, 3, 4, 5, 9, 13, 18:
+                return true
+            case 6, 7, 8, 10, 11, 12, 14, 15, 16:
+                return false
+            default:
+                return nil
+            }
         }
     }
 }
@@ -161,7 +169,6 @@ final class SystemMonitor: ObservableObject {
     private let audio = AudioVolume()
     private let pathMonitor = NWPathMonitor()
     private let physicalPathMonitor = NWPathMonitor(prohibitedInterfaceTypes: [.other])
-    private let pathQueue = DispatchQueue(label: "DuoView.NetworkPath")
     private let wifiBridge = WiFiEventBridge()
     private var lastValidRSSI: (value: Int, uptime: TimeInterval)?
     private var latest = Snapshot()
@@ -317,13 +324,13 @@ final class SystemMonitor: ObservableObject {
 
     private func startPathMonitoring() {
         pathMonitor.pathUpdateHandler = { [weak self] _ in
-            self?.sampleQueue.async { [weak self] in self?.refreshNetworkOnQueue() }
+            self?.refreshNetworkOnQueue()
         }
         physicalPathMonitor.pathUpdateHandler = { [weak self] _ in
-            self?.sampleQueue.async { [weak self] in self?.refreshNetworkOnQueue() }
+            self?.refreshNetworkOnQueue()
         }
-        pathMonitor.start(queue: pathQueue)
-        physicalPathMonitor.start(queue: pathQueue)
+        pathMonitor.start(queue: sampleQueue)
+        physicalPathMonitor.start(queue: sampleQueue)
     }
 
     func refresh() {

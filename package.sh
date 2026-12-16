@@ -47,37 +47,47 @@ notarize_submit() {
 }
 DMG="build/DuoView-$VERSION.dmg"
 mkdir -p build
-STAGE=$(mktemp -d)
-chmod 755 "$STAGE"
-TMP_OUT=$(mktemp -d "build/.pkg.XXXXXX")
-TMP_DMG="$TMP_OUT/DuoView-$VERSION.dmg"
+STAGE=""
+TMP_OUT=""
 MOUNT=""
+detach_mount() {
+  local target="$1"
+  for _ in 1 2 3 4 5; do
+    if hdiutil detach "$target" -quiet 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  hdiutil detach "$target" -force -quiet 2>/dev/null || return 1
+}
 cleanup() {
   if [[ -n "$MOUNT" ]]; then
-    hdiutil detach "$MOUNT" -quiet 2>/dev/null \
-      || hdiutil detach "$MOUNT" -force -quiet 2>/dev/null \
-      || true
+    detach_mount "$MOUNT" || true
     rmdir "$MOUNT" 2>/dev/null || true
   fi
   if [[ -n "$NOTARY_ERR" ]]; then
     rm -f "$NOTARY_ERR"
   fi
-  rm -rf "$TMP_OUT"
-  rm -rf "$STAGE"
+  if [[ -n "$TMP_OUT" ]]; then rm -rf "$TMP_OUT"; fi
+  if [[ -n "$STAGE" ]]; then rm -rf "$STAGE"; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+STAGE=$(mktemp -d)
+chmod 755 "$STAGE"
+TMP_OUT=$(mktemp -d "build/.pkg.XXXXXX")
+TMP_DMG="$TMP_OUT/DuoView-$VERSION.dmg"
 if [[ "$NOTARIZE" == "1" ]]; then
   : "${NOTARY_PROFILE:?NOTARY_PROFILE is required when NOTARIZE=1}"
   APP_ZIP="$STAGE/DuoView.zip"
-  ditto -c -k --keepParent build/DuoView.app "$APP_ZIP"
+  ditto --noextattr --norsrc -c -k --keepParent build/DuoView.app "$APP_ZIP"
   notarize_submit "$APP_ZIP"
   xcrun stapler staple build/DuoView.app
   xcrun stapler validate build/DuoView.app
   rm -f "$APP_ZIP"
 fi
-ditto build/DuoView.app "$STAGE/DuoView.app"
+ditto --noextattr --norsrc build/DuoView.app "$STAGE/DuoView.app"
 ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname DuoView -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$TMP_DMG" >/dev/null
 
@@ -101,8 +111,8 @@ if [[ "$NOTARIZE" == "1" ]]; then
   xcrun stapler validate "$MOUNT/DuoView.app"
   spctl --assess --type open --context context:primary-signature --verbose=4 "$TMP_DMG"
 fi
-hdiutil detach "$MOUNT" -quiet
-rmdir "$MOUNT"
+detach_mount "$MOUNT"
+rmdir "$MOUNT" 2>/dev/null || true
 MOUNT=""
 mv -f "$TMP_DMG" "$DMG"
 echo "Packaged $DMG"

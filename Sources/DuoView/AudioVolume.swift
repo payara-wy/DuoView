@@ -390,6 +390,7 @@ final class AudioVolume {
         if hadFailure {
             scheduleDeviceListenerRetry(for: device, generation: deviceRetryGeneration)
         } else {
+            deviceRetryGeneration += 1
             deviceListenerRetryAttempts = 0
             deviceListenerRetryPending = false
         }

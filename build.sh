@@ -12,8 +12,16 @@ if [[ "$REQUIRE_SIGNED" == "1" && "$SIGN_IDENTITY" == "-" ]]; then
 fi
 swift build -c release
 APP="build/DuoView.app"
+STAGE=""
+TMP_APP=""
+cleanup() {
+  if [[ -n "$TMP_APP" ]]; then rm -rf "$TMP_APP"; fi
+  if [[ -n "$STAGE" ]]; then rm -rf "$STAGE"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 STAGE=$(mktemp -d)
-trap 'rm -rf "$STAGE"' EXIT
 STAGE_APP="$STAGE/DuoView.app"
 mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources"
 cp -R Support/AppIcon.icns "$STAGE_APP/Contents/Resources/"
@@ -33,6 +41,10 @@ else
 fi
 codesign --verify --deep --strict --verbose=2 "$STAGE_APP"
 mkdir -p build
+TMP_APP=$(mktemp -d "build/.app.XXXXXX")
+mv "$STAGE_APP" "$TMP_APP/DuoView.app"
 rm -rf "$APP"
-mv "$STAGE_APP" "$APP"
+mv "$TMP_APP/DuoView.app" "$APP"
+rmdir "$TMP_APP"
+TMP_APP=""
 echo "Built $APP"
