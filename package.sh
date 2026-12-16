@@ -46,8 +46,11 @@ notarize_submit() {
   fi
 }
 DMG="build/DuoView-$VERSION.dmg"
+mkdir -p build
 STAGE=$(mktemp -d)
 chmod 755 "$STAGE"
+TMP_OUT=$(mktemp -d "build/.pkg.XXXXXX")
+TMP_DMG="$TMP_OUT/DuoView-$VERSION.dmg"
 MOUNT=""
 cleanup() {
   if [[ -n "$MOUNT" ]]; then
@@ -59,6 +62,7 @@ cleanup() {
   if [[ -n "$NOTARY_ERR" ]]; then
     rm -f "$NOTARY_ERR"
   fi
+  rm -rf "$TMP_OUT"
   rm -rf "$STAGE"
 }
 trap cleanup EXIT
@@ -75,26 +79,30 @@ if [[ "$NOTARIZE" == "1" ]]; then
 fi
 ditto build/DuoView.app "$STAGE/DuoView.app"
 ln -s /Applications "$STAGE/Applications"
-hdiutil create -volname DuoView -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG" >/dev/null
+hdiutil create -volname DuoView -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$TMP_DMG" >/dev/null
 
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
-  xattr -cr "$DMG"
-  codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG"
-  codesign --verify --strict --verbose=2 "$DMG"
+  xattr -cr "$TMP_DMG"
+  codesign --force --timestamp --sign "$SIGN_IDENTITY" "$TMP_DMG"
+  codesign --verify --strict --verbose=2 "$TMP_DMG"
 fi
 if [[ "$NOTARIZE" == "1" ]]; then
   : "${NOTARY_PROFILE:?NOTARY_PROFILE is required when NOTARIZE=1}"
-  notarize_submit "$DMG"
-  xcrun stapler staple "$DMG"
-  xcrun stapler validate "$DMG"
+  notarize_submit "$TMP_DMG"
+  xcrun stapler staple "$TMP_DMG"
+  xcrun stapler validate "$TMP_DMG"
 fi
 MOUNT=$(mktemp -d)
-hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$DMG" >/dev/null
+hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$TMP_DMG" >/dev/null
 codesign --verify --deep --strict --verbose=2 "$MOUNT/DuoView.app"
 if [[ "$NOTARIZE" == "1" ]]; then
   spctl --assess --type execute --verbose=4 "$MOUNT/DuoView.app"
   xcrun stapler validate "$MOUNT/DuoView.app"
-  spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG"
+  spctl --assess --type open --context context:primary-signature --verbose=4 "$TMP_DMG"
 fi
+hdiutil detach "$MOUNT" -quiet
+rmdir "$MOUNT"
+MOUNT=""
+mv -f "$TMP_DMG" "$DMG"
 echo "Packaged $DMG"

@@ -66,8 +66,12 @@ enum StatusIcon {
 
     /// Custom colors are drawn strictly as chosen; only normalize the color space.
     static func colorForBackground(_ color: NSColor, effectiveAppearance: NSAppearance) -> NSColor {
-        if color.colorSpace == .sRGB { return color }
-        return color.usingColorSpace(.sRGB) ?? defaultInk(for: effectiveAppearance)
+        if color.type == .componentBased, color.colorSpace == .sRGB { return color }
+        var converted: NSColor?
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            converted = color.usingColorSpace(.sRGB)
+        }
+        return converted ?? defaultInk(for: effectiveAppearance)
     }
 
     private static func cachedSymbol(named name: String,
@@ -267,12 +271,17 @@ enum StatusIcon {
         }
     }
 
-    private static func ring(_ fraction: CGFloat, _ color: NSColor) {
-        guard fraction > 0 else { return }
+    private static func ring(from startFraction: CGFloat, to endFraction: CGFloat,
+                             _ color: NSColor) {
+        let clampedStart = min(max(startFraction, 0), 1)
+        let clampedEnd = min(max(endFraction, 0), 1)
+        guard clampedEnd > clampedStart else { return }
         let start: CGFloat = 212, sweep: CGFloat = 244 // clockwise, open at the bottom
         let path = NSBezierPath()
-        path.appendArc(withCenter: center, radius: radius, startAngle: start,
-                       endAngle: start - sweep * fraction, clockwise: true)
+        path.appendArc(withCenter: center, radius: radius,
+                       startAngle: start - sweep * clampedStart,
+                       endAngle: start - sweep * clampedEnd,
+                       clockwise: true)
         path.lineWidth = 1.9
         path.lineCapStyle = .round
         color.setStroke()
@@ -281,20 +290,14 @@ enum StatusIcon {
 
     private static func drawBattery(_ battery: Battery?, trackInk: NSColor, fillInk: NSColor,
                                     dim: CGFloat, launch: LaunchAnimation?) {
-        let trackFraction = launch?.track ?? 1
-        let levelFraction = CGFloat(battery?.level ?? 1) * (launch?.level ?? 1)
-        if dim > 0, trackFraction > 0 {
-            ring(trackFraction, trackInk.withAlphaComponent(dim))
+        let trackFraction = min(max(launch?.track ?? 1, 0), 1)
+        let levelFraction = min(max(CGFloat(battery?.level ?? 1) * (launch?.level ?? 1), 0),
+                                trackFraction)
+        if dim > 0, trackFraction > levelFraction {
+            ring(from: levelFraction, to: trackFraction, trackInk.withAlphaComponent(dim))
         }
         if levelFraction > 0 {
-            guard let ctx = NSGraphicsContext.current?.cgContext else {
-                ring(levelFraction, fillInk)
-                return
-            }
-            ctx.saveGState()
-            ctx.setBlendMode(.copy)
-            ring(levelFraction, fillInk)
-            ctx.restoreGState()
+            ring(from: 0, to: levelFraction, fillInk)
         }
     }
 
@@ -564,11 +567,12 @@ enum StatusIcon {
         let progress = isMuted ? 0 : clamped
 
         let sweep = volumeArcEndAngle - volumeArcStartAngle
-        let fillEnd = volumeArcStartAngle + sweep * CGFloat(progress) * launchAmount
-        if dim > 0, launchAmount > 0 {
+        let fillAmount = CGFloat(progress) * launchAmount
+        let fillEnd = volumeArcStartAngle + sweep * fillAmount
+        if dim > 0, launchAmount > 0, fillEnd < volumeArcEndAngle {
             let track = NSBezierPath()
             track.appendArc(withCenter: center, radius: radius,
-                            startAngle: volumeArcStartAngle, endAngle: volumeArcEndAngle,
+                            startAngle: fillEnd, endAngle: volumeArcEndAngle,
                             clockwise: false)
             track.lineWidth = volumeArcLineWidth
             track.lineCapStyle = .round
@@ -576,7 +580,7 @@ enum StatusIcon {
             track.stroke()
         }
 
-        guard progress > 0, launchAmount > 0 else { return }
+        guard fillAmount > 0 else { return }
         let fill = NSBezierPath()
         fill.appendArc(withCenter: center, radius: radius,
                        startAngle: volumeArcStartAngle,
@@ -584,16 +588,8 @@ enum StatusIcon {
                        clockwise: false)
         fill.lineWidth = volumeArcLineWidth
         fill.lineCapStyle = .round
-        if let ctx = NSGraphicsContext.current?.cgContext {
-            ctx.saveGState()
-            ctx.setBlendMode(.copy)
-            activeInk.setStroke()
-            fill.stroke()
-            ctx.restoreGState()
-        } else {
-            activeInk.setStroke()
-            fill.stroke()
-        }
+        activeInk.setStroke()
+        fill.stroke()
     }
 
     private static func grow(around point: NSPoint, by scale: CGFloat) {

@@ -173,9 +173,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func ensureAwakeOnInteraction() {
         guard isSuspended, CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
-        sleepReasons.remove(.system)
-        sleepReasons.remove(.screen)
-        applySuspensionState()
+        let wasSuspended = isSuspended
+        sleepReasons.removeAll()
+        if isSuspended != wasSuspended {
+            applySuspensionState()
+        }
     }
     @objc private func sessionDidResign() { updateSleepReason(.session, active: true) }
     @objc private func sessionDidBecomeActive() { updateSleepReason(.session, active: false) }
@@ -215,7 +217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func makeBatteryMenu() -> NSMenu {
         let view = BatteryPanelView(snapshot: monitor.snapshot)
-        let menu = makeMenu(view, width: 200)
+        let menu = makeMenu(view, width: BatteryPanelView.panelWidth)
         let settings = NSMenuItem(title: monitor.snapshot.battery == nil ? "系统电源设置…" : "电池设置…",
                                   action: #selector(openBatterySettings), keyEquivalent: "")
         settings.target = self
@@ -402,7 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// Assembles the icon part by part, in place.
     private func playLaunchAnimation() {
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        guard !isSuspended, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         launch = LaunchAnimation(time: 0)
         meter.hideBars()
         drawIcon(monitor.snapshot)

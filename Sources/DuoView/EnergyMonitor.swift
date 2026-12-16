@@ -23,6 +23,8 @@ final class EnergyMonitor {
         let owner: ProcessKey
         let user: UInt64
         let sys: UInt64
+        /// Wall-clock second of this sample.
+        let wallSec: UInt64
         /// Wall-clock second of the sample before this one; zero when unknown.
         let previousWallSec: UInt64
     }
@@ -159,6 +161,7 @@ final class EnergyMonitor {
             latestSampleID += 1
             appliedSampleID = latestSampleID
             isCollecting = false
+            lastSampleWallSec = 0
         } else {
             isPaused = false
             if AppSettings.shared.showHeavyApps { start() }
@@ -388,7 +391,8 @@ final class EnergyMonitor {
                              current: [ProcessKey: (owner: ProcessKey, user: UInt64, sys: UInt64)]) {
         let cutoff = Self.cutoff(windowNow: windowNow)
         let previousWallSec = lastSampleWallSec
-        lastSampleWallSec = UInt64(Date().timeIntervalSince1970)
+        let currentWallSec = UInt64(max(0, Date().timeIntervalSince1970))
+        lastSampleWallSec = currentWallSec
         for (key, ticks) in current {
             var samples = history[key] ?? []
             samples.removeAll { $0.windowTimestamp < cutoff }
@@ -397,12 +401,13 @@ final class EnergyMonitor {
             }
             samples.append(Sample(cpuTimestamp: cpuNow, windowTimestamp: windowNow,
                                   owner: ticks.owner, user: ticks.user, sys: ticks.sys,
-                                  previousWallSec: previousWallSec))
+                                  wallSec: currentWallSec, previousWallSec: previousWallSec))
             history[key] = samples.isEmpty ? nil : samples
         }
 
         let currentKeys = Set(current.keys)
         let exited = history.keys.filter { !currentKeys.contains($0) }
+        let maxSingleIntervalSec = UInt64(Self.sampleInterval * 3)
         for key in exited {
             if let raw = history[key] {
                 let samples = raw.filter { $0.windowTimestamp >= cutoff }
@@ -423,7 +428,10 @@ final class EnergyMonitor {
                         }
                     }
                 } else if samples.count == 1, let sample = samples.first,
-                          sample.previousWallSec > 0, key.startSec >= sample.previousWallSec {
+                          sample.previousWallSec > 0,
+                          sample.wallSec >= sample.previousWallSec,
+                          sample.wallSec - sample.previousWallSec <= maxSingleIntervalSec,
+                          key.startSec >= sample.previousWallSec {
                     // Born and exited within a single sample interval: attribute its total ticks.
                     let ticks = sample.user &+ sample.sys
                     if ticks > 0, cpuNow > sample.cpuTimestamp {

@@ -7,6 +7,8 @@ import SwiftUI
 /// The left-click battery & energy panel, styled like the system battery menu (Liquid Glass).
 /// Receives a frozen snapshot at build time so the open menu never changes until the next click.
 struct BatteryPanelView: View {
+    static let panelWidth: CGFloat = 220
+
     let snapshot: Snapshot
     private let heavyApps: [EnergyMonitor.AppUsage]
     private let showPowerSource: Bool
@@ -32,7 +34,7 @@ struct BatteryPanelView: View {
             }
         }
         .padding(.bottom, 2)
-        .frame(width: 200)
+        .frame(width: Self.panelWidth)
     }
 
     private var powerRow: some View {
@@ -44,8 +46,16 @@ struct BatteryPanelView: View {
     }
 
     private var powerSourceText: String {
-        guard let battery = snapshot.battery else { return "电源适配器" }
-        return battery.state == .onBattery ? "电池" : "电源适配器"
+        let base: String
+        let isLowPower: Bool
+        if let battery = snapshot.battery {
+            base = battery.state == .onBattery ? "电池" : "电源适配器"
+            isLowPower = battery.isLowPowerMode
+        } else {
+            base = "电源适配器"
+            isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
+        return isLowPower ? "\(base)(低电量模式)" : base
     }
 
     private var heavyAppsSection: some View {

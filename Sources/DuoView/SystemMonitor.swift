@@ -7,9 +7,12 @@
 
 import Combine
 import CoreWLAN
+import Darwin
 import Foundation
 import IOKit.ps
 import Network
+import ObjectiveC
+import notify
 
 struct Battery: Equatable {
     var level: Double
@@ -67,7 +70,6 @@ struct Snapshot: Equatable {
 private struct NetworkPathInfo: Equatable, Sendable {
     var satisfied = false
     var wired = false
-    var wireless = false
     var expensive = false
 }
 
@@ -88,8 +90,71 @@ private final class WiFiEventBridge: NSObject, CWEventDelegate {
     }
 }
 
+private struct SmartChargeUIStateReader {
+    typealias StateFn = @convention(c) (
+        AnyObject, Selector,
+        UnsafeMutablePointer<UInt>, UnsafeMutablePointer<UInt>,
+        UnsafeMutablePointer<Bool>, UnsafeMutablePointer<AnyObject?>
+    ) -> Bool
+
+    private let client: AnyObject
+    private let selector: Selector
+    private let stateFn: StateFn
+
+    init?() {
+        guard dlopen("/System/Library/PrivateFrameworks/PowerUI.framework/PowerUI", RTLD_LAZY) != nil,
+              let cls = NSClassFromString("PowerUISmartChargeClient") else { return nil }
+        let allocSel = NSSelectorFromString("alloc")
+        let initSel = NSSelectorFromString("initWithClientName:")
+        let stateSel = NSSelectorFromString("smartChargingUIState:chargeLimit:chargingOverrideAllowed:withError:")
+        guard let allocMethod = class_getClassMethod(cls, allocSel),
+              let initMethod = class_getInstanceMethod(cls, initSel),
+              let stateMethod = class_getInstanceMethod(cls, stateSel),
+              let initTypes = method_getTypeEncoding(initMethod),
+              String(cString: initTypes) == "@24@0:8@16",
+              let stateTypes = method_getTypeEncoding(stateMethod),
+              String(cString: stateTypes) == "B48@0:8^Q16^Q24^B32^@40" else { return nil }
+
+        let allocFn = unsafeBitCast(method_getImplementation(allocMethod),
+                                    to: (@convention(c) (AnyClass, Selector) -> AnyObject).self)
+        let initFn = unsafeBitCast(method_getImplementation(initMethod),
+                                   to: (@convention(c) (AnyObject, Selector, NSString) -> Unmanaged<AnyObject>).self)
+        let raw = allocFn(cls, allocSel)
+        client = initFn(raw, initSel, "DuoView" as NSString).takeRetainedValue()
+        selector = stateSel
+        stateFn = unsafeBitCast(method_getImplementation(stateMethod), to: StateFn.self)
+    }
+
+    func isCharging(level: Double) -> Bool? {
+        var state: UInt = 0
+        var chargeLimit: UInt = 0
+        var overrideAllowed = false
+        var error: AnyObject?
+        guard stateFn(client, selector, &state, &chargeLimit, &overrideAllowed, &error) else {
+            return nil
+        }
+        switch state {
+        case 1, 17:
+            return level < 0.999
+        case 2, 3, 4, 5, 9, 13, 18:
+            return true
+        case 6, 7, 8, 10, 11, 12, 14, 15, 16:
+            return false
+        default:
+            return nil
+        }
+    }
+}
+
 /// Samples system state on a private serial queue; UI snapshots are published on the main queue.
 final class SystemMonitor: ObservableObject {
+    private static let smartChargeUIStateReader = SmartChargeUIStateReader()
+
+    private final class PowerSourceContext {
+        weak var monitor: SystemMonitor?
+        init(_ monitor: SystemMonitor) { self.monitor = monitor }
+    }
+
     @Published private(set) var snapshot = Snapshot()
 
     private let sampleQueue = DispatchQueue(label: "DuoView.SystemMonitor", qos: .utility)
@@ -98,12 +163,13 @@ final class SystemMonitor: ObservableObject {
     private let physicalPathMonitor = NWPathMonitor(prohibitedInterfaceTypes: [.other])
     private let pathQueue = DispatchQueue(label: "DuoView.NetworkPath")
     private let wifiBridge = WiFiEventBridge()
-    private var pathInfo: NetworkPathInfo?
-    private var physicalPathInfo: NetworkPathInfo?
     private var lastValidRSSI: (value: Int, uptime: TimeInterval)?
     private var latest = Snapshot()
     private var timer: DispatchSourceTimer?
+    private var batteryTimer: DispatchSourceTimer?
     private var powerSourceRunLoopSource: CFRunLoopSource?
+    private var powerSourceContext: UnsafeMutableRawPointer?
+    private var powerSourceNotifyTokens: [Int32] = []
     private var lowPowerObserver: NSObjectProtocol?
     private var wifiEventsStarted = false
     private var isPaused = false
@@ -128,8 +194,7 @@ final class SystemMonitor: ObservableObject {
 
     /// Called on the main thread during termination; also safe to call multiple times.
     func stop() {
-        timer?.cancel()
-        timer = nil
+        stopTimer()
         stopBatteryMonitoring()
         stopWiFiMonitoring()
         pathMonitor.cancel()
@@ -144,22 +209,54 @@ final class SystemMonitor: ObservableObject {
         t.setEventHandler { [weak self] in self?.refreshOnQueue() }
         t.resume()
         timer = t
+
+        let battery = DispatchSource.makeTimerSource(queue: sampleQueue)
+        battery.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2),
+                         leeway: .milliseconds(300))
+        battery.setEventHandler { [weak self] in
+            self?.refreshBatteryOnQueue()
+        }
+        battery.resume()
+        batteryTimer = battery
     }
 
     private func stopTimer() {
         timer?.cancel()
         timer = nil
+        batteryTimer?.cancel()
+        batteryTimer = nil
     }
 
     private func startBatteryMonitoring() {
-        let context = Unmanaged.passUnretained(self).toOpaque()
+        let context = Unmanaged.passRetained(PowerSourceContext(self)).toOpaque()
         if let source = IOPSNotificationCreateRunLoopSource({ ctx in
             guard let ctx else { return }
-            let monitor = Unmanaged<SystemMonitor>.fromOpaque(ctx).takeUnretainedValue()
+            let box = Unmanaged<PowerSourceContext>.fromOpaque(ctx).takeUnretainedValue()
+            guard let monitor = box.monitor else { return }
             monitor.sampleQueue.async { [weak monitor] in monitor?.refreshBatteryOnQueue() }
         }, context)?.takeRetainedValue() {
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
             powerSourceRunLoopSource = source
+            powerSourceContext = context
+        } else {
+            Unmanaged<PowerSourceContext>.fromOpaque(context).release()
+        }
+        let chargingNames = [kIOPSNotifyAnyPowerSource,
+                             "com.apple.system.powersources.chargingiconography",
+                             "com.apple.powerui.mclstatuschanged",
+                             "com.apple.powerui.smartchargestatuschanged"]
+        for name in chargingNames {
+            var token: Int32 = 0
+            let status = notify_register_dispatch(name, &token, sampleQueue) { [weak self] _ in
+                guard let self else { return }
+                self.refreshBatteryOnQueue()
+                self.sampleQueue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+                    self?.refreshBatteryOnQueue()
+                }
+            }
+            if status == 0 {
+                powerSourceNotifyTokens.append(token)
+            }
         }
         lowPowerObserver = NotificationCenter.default.addObserver(
             forName: .NSProcessInfoPowerStateDidChange,
@@ -171,11 +268,20 @@ final class SystemMonitor: ObservableObject {
     }
 
     private func stopBatteryMonitoring() {
+        for token in powerSourceNotifyTokens {
+            notify_cancel(token)
+        }
+        powerSourceNotifyTokens.removeAll()
         if let source = powerSourceRunLoopSource {
+            let context = powerSourceContext
             powerSourceRunLoopSource = nil
+            powerSourceContext = nil
             let cleanup = {
                 CFRunLoopSourceInvalidate(source)
                 CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+                if let context {
+                    Unmanaged<PowerSourceContext>.fromOpaque(context).release()
+                }
             }
             if Thread.isMainThread {
                 cleanup()
@@ -210,33 +316,11 @@ final class SystemMonitor: ObservableObject {
     }
 
     private func startPathMonitoring() {
-        pathMonitor.pathUpdateHandler = { [weak self] path in
-            let info = NetworkPathInfo(
-                satisfied: path.status == .satisfied,
-                wired: path.usesInterfaceType(.wiredEthernet),
-                wireless: path.usesInterfaceType(.wifi),
-                expensive: path.isExpensive
-            )
-            guard let self else { return }
-            self.sampleQueue.async { [weak self] in
-                guard let self else { return }
-                self.pathInfo = info
-                self.refreshNetworkOnQueue()
-            }
+        pathMonitor.pathUpdateHandler = { [weak self] _ in
+            self?.sampleQueue.async { [weak self] in self?.refreshNetworkOnQueue() }
         }
-        physicalPathMonitor.pathUpdateHandler = { [weak self] path in
-            let info = NetworkPathInfo(
-                satisfied: path.status == .satisfied,
-                wired: path.usesInterfaceType(.wiredEthernet),
-                wireless: path.usesInterfaceType(.wifi),
-                expensive: path.isExpensive
-            )
-            guard let self else { return }
-            self.sampleQueue.async { [weak self] in
-                guard let self else { return }
-                self.physicalPathInfo = info
-                self.refreshNetworkOnQueue()
-            }
+        physicalPathMonitor.pathUpdateHandler = { [weak self] _ in
+            self?.sampleQueue.async { [weak self] in self?.refreshNetworkOnQueue() }
         }
         pathMonitor.start(queue: pathQueue)
         physicalPathMonitor.start(queue: pathQueue)
@@ -320,26 +404,47 @@ final class SystemMonitor: ObservableObject {
                   d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
                   let current = d[kIOPSCurrentCapacityKey] as? Int,
                   let max = d[kIOPSMaxCapacityKey] as? Int, max > 0 else { continue }
-            return Battery(level: min(Swift.max(Double(current) / Double(max), 0), 1),
-                           isCharging: d[kIOPSIsChargingKey] as? Bool ?? false,
-                           isPluggedIn: d[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue,
+            let level = min(Swift.max(Double(current) / Double(max), 0), 1)
+            let pluggedIn = d[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue
+            let iopsCharging = d[kIOPSIsChargingKey] as? Bool ?? false
+            let isCharging: Bool
+            if pluggedIn {
+                isCharging = Self.smartChargeUIStateReader?.isCharging(level: level) ?? iopsCharging
+            } else {
+                isCharging = false
+            }
+            return Battery(level: level,
+                           isCharging: isCharging,
+                           isPluggedIn: pluggedIn,
                            isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled)
         }
         return nil
     }
 
+    private static func makePathInfo(_ path: NWPath) -> NetworkPathInfo {
+        NetworkPathInfo(
+            satisfied: path.status == .satisfied,
+            wired: path.usesInterfaceType(.wiredEthernet),
+            expensive: path.isExpensive
+        )
+    }
+
     private func readNetwork() -> NetworkDisplay {
-        let effectivePath = physicalPathInfo ?? pathInfo
-        if let p = effectivePath, p.satisfied {
-            if p.expensive && (p.wired || p.wireless) {
+        let physical = Self.makePathInfo(physicalPathMonitor.currentPath)
+        let fallback = Self.makePathInfo(pathMonitor.currentPath)
+        let effectivePath = physical.satisfied ? physical : fallback
+
+        if effectivePath.satisfied {
+            if effectivePath.expensive {
                 lastValidRSSI = nil
                 return .hotspot
             }
-            if p.wired {
+            if effectivePath.wired {
                 lastValidRSSI = nil
                 return .ethernet
             }
         }
+
         guard let interface = CWWiFiClient.shared().interface() else {
             lastValidRSSI = nil
             return .off
@@ -368,10 +473,6 @@ final class SystemMonitor: ObservableObject {
             rssi = cached.value
         } else {
             rssi = nil
-        }
-
-        if let effectivePath, effectivePath.satisfied, effectivePath.wireless, effectivePath.expensive {
-            return .hotspot
         }
         return .connected(bars: rssi.map(NetworkDisplay.wifiBars(forRSSI:)))
     }

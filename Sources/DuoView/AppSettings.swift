@@ -21,13 +21,13 @@ final class AppSettings: ObservableObject {
     /// The ring is yellow while charging and green while plugged in but not charging, unless the user picks a color.
     static let defaultChargingColor = Color(red: 255 / 255, green: 149 / 255, blue: 0 / 255)
     static let defaultPluggedInColor = Color(red: 0 / 255, green: 249 / 255, blue: 0 / 255)
-    static let defaultLowColor = Color(red: 255 / 255, green: 141 / 255, blue: 40 / 255)
+    static let defaultLowColor = Color(red: 255 / 255, green: 204 / 255, blue: 0 / 255)
     static let defaultCriticalColor = Color(red: 255 / 255, green: 59 / 255, blue: 48 / 255)
     static let defaultBluetoothVolumeColor = Color(red: 0 / 255, green: 122 / 255, blue: 255 / 255)
 
     static let defaultChargingNSColor = NSColor(srgbRed: 1, green: 149.0 / 255.0, blue: 0, alpha: 1)
     static let defaultPluggedInNSColor = NSColor(srgbRed: 0, green: 249.0 / 255.0, blue: 0, alpha: 1)
-    static let defaultLowNSColor = NSColor(srgbRed: 1, green: 141.0 / 255.0, blue: 40.0 / 255.0, alpha: 1)
+    static let defaultLowNSColor = NSColor(srgbRed: 1, green: 204.0 / 255.0, blue: 0, alpha: 1)
     static let defaultCriticalNSColor = NSColor(srgbRed: 1, green: 59.0 / 255.0, blue: 48.0 / 255.0, alpha: 1)
     static let defaultBluetoothVolumeNSColor = NSColor(srgbRed: 0, green: 122.0 / 255.0, blue: 1, alpha: 1)
 
@@ -405,10 +405,12 @@ final class AppSettings: ObservableObject {
         if isApplyingStoredColor { return }
         guard let color else {
             lastPersistedHex[key] = nil
+            nsColorCache[key] = nil
             defaults.removeObject(forKey: key)
             return
         }
         guard let normalized = Self.normalizeToSRGB(color) else { return }
+        nsColorCache[key] = normalized.color.nsColor
         guard lastPersistedHex[key] != normalized.hex else { return }
         lastPersistedHex[key] = normalized.hex
         defaults.set(normalized.hex, forKey: key)
