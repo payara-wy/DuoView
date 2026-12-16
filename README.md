@@ -7,6 +7,11 @@ Duo View 是一个原生 macOS 菜单栏状态应用：把 **电池、Wi‑Fi、
   <img src="assets/demo-airpods.svg?v=2" width="30%" alt="蓝牙音频连接：中心显示 AirPods">
   <img src="assets/demo-volume.svg?v=2" width="30%" alt="音量指示：底部圆点 3/4">
 </p>
+<p align="center">
+  <img src="assets/demo-battery-85.svg" width="30%" alt="电量 85%：Wi-Fi 已连接，圆弧音量">
+  <img src="assets/demo-battery-orange.svg" width="30%" alt="电量 85%：橙色电量圈">
+  <img src="assets/demo-wifi-off.svg" width="30%" alt="Wi-Fi 已关闭">
+</p>
 
 ## 功能
 
