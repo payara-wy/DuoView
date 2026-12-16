@@ -150,7 +150,12 @@ struct SettingsPanelView: View {
             Slider(
                 value: Binding(
                     get: { settings.dimOpacity },
-                    set: { settings.dimOpacity = ($0 * 100).rounded() / 100 }
+                    set: {
+                        let next = ($0 * 100).rounded() / 100
+                        if next != settings.dimOpacity {
+                            settings.dimOpacity = next
+                        }
+                    }
                 ),
                 in: AppSettings.dimOpacityRange
             )
