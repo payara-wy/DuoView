@@ -44,9 +44,9 @@ Duo View 是一个原生 macOS 菜单栏状态应用：把 **电池、Wi‑Fi、
 
 ## 安装
 
-从 [Releases](https://github.com/payara-wy/DuoView/releases) 下载最新的 `DuoView-*.dmg`，打开后把 `DuoView.app` 拖入「应用程序」。
-
-首次启动后，应用只驻留在菜单栏，不显示 Dock 图标。
+前往 GitHub Releases(https://github.com/payara-wy/DuoView/releases) 下载 .dmg 安装包。
+打开安装包，将「Duo View」拖入「应用程序」，再从 Finder 的「应用程序」中打开它。
+此版本采用 ad hoc 签名，未经 Apple 公证。如果首次启动提示无法验证开发者或 Apple 无法检查该应用，确认安装包来自本仓库且完整后，打开「系统设置 → 隐私与安全性」，向下滚动并点「仍要打开」，再在提示框中确认。按钮只会在尝试打开应用后出现。详见 Apple 的打开应用说明。
 
 ## 使用
 
