@@ -44,8 +44,10 @@ final class BluetoothAudio {
             self.known.removeAll()
             self.hasInitializedKnown = false
             self.hasSuppressionBaseline = false
-            self.suppressConnectUntil = .now() + .seconds(2)
-            self.startKnownInitialization()
+            if !self.isPaused {
+                self.suppressConnectUntil = .now() + .seconds(2)
+                self.startKnownInitialization()
+            }
         }
     }
 
@@ -100,13 +102,14 @@ final class BluetoothAudio {
     }
 
     private func attemptKnownInitialization(generation: Int, attempt: Int) {
-        guard generation == knownInitGeneration, !hasInitializedKnown else { return }
+        guard !isPaused, generation == knownInitGeneration, !hasInitializedKnown else { return }
         if let current = connected() {
             if let deadline = suppressConnectUntil, DispatchTime.now() < deadline {
                 known = Set(current.keys)
                 hasSuppressionBaseline = true
                 queue.asyncAfter(deadline: deadline) { [weak self] in
                     guard let self,
+                          !self.isPaused,
                           self.knownInitGeneration == generation,
                           !self.hasInitializedKnown,
                           self.suppressConnectUntil != nil else { return }
@@ -142,7 +145,7 @@ final class BluetoothAudio {
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.registerSystemListeners()
-            if self.listenerRetryAttempts == 0 && !self.hasInitializedKnown {
+            if self.listenerRetryAttempts == 0 && !self.hasInitializedKnown && !self.isPaused {
                 self.startKnownInitialization()
             }
         }
@@ -160,7 +163,11 @@ final class BluetoothAudio {
         queue.async { [weak self] in
             guard let self, self.isPaused != paused else { return }
             self.isPaused = paused
-            if !paused {
+            if paused {
+                self.knownInitGeneration += 1
+                self.suppressConnectUntil = nil
+                self.hasSuppressionBaseline = false
+            } else {
                 self.hasInitializedKnown = false
                 self.hasSuppressionBaseline = false
                 self.suppressConnectUntil = .now() + .seconds(5)

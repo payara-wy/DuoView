@@ -94,7 +94,7 @@ private struct SmartChargeUIStateReader {
     typealias StateFn = @convention(c) (
         AnyObject, Selector,
         UnsafeMutablePointer<UInt>, UnsafeMutablePointer<UInt>,
-        UnsafeMutablePointer<Bool>, UnsafeMutablePointer<AnyObject?>
+        UnsafeMutablePointer<Bool>, UnsafeMutablePointer<Unmanaged<AnyObject>?>?
     ) -> Bool
 
     private let client: AnyObject
@@ -116,32 +116,35 @@ private struct SmartChargeUIStateReader {
               String(cString: stateTypes) == "B48@0:8^Q16^Q24^B32^@40" else { return nil }
 
         let allocFn = unsafeBitCast(method_getImplementation(allocMethod),
-                                    to: (@convention(c) (AnyClass, Selector) -> AnyObject).self)
+                                    to: (@convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?).self)
         let initFn = unsafeBitCast(method_getImplementation(initMethod),
-                                   to: (@convention(c) (AnyObject, Selector, NSString) -> Unmanaged<AnyObject>).self)
-        let raw = allocFn(cls, allocSel)
-        client = initFn(raw, initSel, "DuoView" as NSString).takeRetainedValue()
+                                   to: (@convention(c) (Unmanaged<AnyObject>, Selector, NSString) -> Unmanaged<AnyObject>?).self)
+        guard let raw = allocFn(cls, allocSel),
+              let initialized = initFn(raw, initSel, "DuoView" as NSString) else { return nil }
+        client = initialized.takeRetainedValue()
         selector = stateSel
         stateFn = unsafeBitCast(method_getImplementation(stateMethod), to: StateFn.self)
     }
 
     func isCharging(level: Double) -> Bool? {
-        var state: UInt = 0
-        var chargeLimit: UInt = 0
-        var overrideAllowed = false
-        var error: AnyObject?
-        guard stateFn(client, selector, &state, &chargeLimit, &overrideAllowed, &error) else {
-            return nil
-        }
-        switch state {
-        case 1, 17:
-            return level < 0.999
-        case 2, 3, 4, 5, 9, 13, 18:
-            return true
-        case 6, 7, 8, 10, 11, 12, 14, 15, 16:
-            return false
-        default:
-            return nil
+        autoreleasepool {
+            var state: UInt = 0
+            var chargeLimit: UInt = 0
+            var overrideAllowed = false
+            var error: Unmanaged<AnyObject>?
+            guard stateFn(client, selector, &state, &chargeLimit, &overrideAllowed, &error) else {
+                return nil
+            }
+            switch state {
+            case 1, 17:
+                return level < 0.999
+            case 2, 3, 4, 5, 9, 13, 18:
+                return true
+            case 6, 7, 8, 10, 11, 12, 14, 15, 16:
+                return false
+            default:
+                return nil
+            }
         }
     }
 }

@@ -52,11 +52,19 @@ chmod 755 "$STAGE"
 TMP_OUT=$(mktemp -d "build/.pkg.XXXXXX")
 TMP_DMG="$TMP_OUT/DuoView-$VERSION.dmg"
 MOUNT=""
+detach_mount() {
+  local target="$1"
+  for _ in 1 2 3 4 5; do
+    if hdiutil detach "$target" -quiet 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  hdiutil detach "$target" -force -quiet 2>/dev/null || return 1
+}
 cleanup() {
   if [[ -n "$MOUNT" ]]; then
-    hdiutil detach "$MOUNT" -quiet 2>/dev/null \
-      || hdiutil detach "$MOUNT" -force -quiet 2>/dev/null \
-      || true
+    detach_mount "$MOUNT" || true
     rmdir "$MOUNT" 2>/dev/null || true
   fi
   if [[ -n "$NOTARY_ERR" ]]; then
@@ -101,8 +109,8 @@ if [[ "$NOTARIZE" == "1" ]]; then
   xcrun stapler validate "$MOUNT/DuoView.app"
   spctl --assess --type open --context context:primary-signature --verbose=4 "$TMP_DMG"
 fi
-hdiutil detach "$MOUNT" -quiet
-rmdir "$MOUNT"
+detach_mount "$MOUNT"
+rmdir "$MOUNT" 2>/dev/null || true
 MOUNT=""
 mv -f "$TMP_DMG" "$DMG"
 echo "Packaged $DMG"

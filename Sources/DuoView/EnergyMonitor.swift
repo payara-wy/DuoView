@@ -38,7 +38,8 @@ final class EnergyMonitor {
     private struct RetiredSegment {
         let startCPU: UInt64
         let endCPU: UInt64
-        let windowTimestamp: UInt64
+        let startWindow: UInt64
+        let endWindow: UInt64
         let cpuTicks: UInt64
     }
 
@@ -199,10 +200,25 @@ final class EnergyMonitor {
 
         for (owner, segments) in retiredDeltas {
             for segment in segments where segment.endCPU > segment.startCPU && segment.cpuTicks > 0 {
-                var aggregate = byOwner[owner] ?? OwnerAggregate(timestamp: segment.startCPU)
-                aggregate.minStart = min(aggregate.minStart, segment.startCPU)
+                guard segment.endWindow >= cutoff else { continue }
+                let effectiveTicks: UInt64
+                let effectiveStartCPU: UInt64
+                if segment.startWindow < cutoff && segment.endWindow > segment.startWindow {
+                    let totalWindow = Double(segment.endWindow - segment.startWindow)
+                    let inWindow = Double(segment.endWindow - cutoff)
+                    let ratio = min(1.0, max(0.0, inWindow / totalWindow))
+                    effectiveTicks = UInt64(Double(segment.cpuTicks) * ratio)
+                    let cpuSpan = Double(segment.endCPU - segment.startCPU)
+                    effectiveStartCPU = segment.endCPU - UInt64(cpuSpan * ratio)
+                } else {
+                    effectiveTicks = segment.cpuTicks
+                    effectiveStartCPU = segment.startCPU
+                }
+                guard effectiveTicks > 0, segment.endCPU > effectiveStartCPU else { continue }
+                var aggregate = byOwner[owner] ?? OwnerAggregate(timestamp: effectiveStartCPU)
+                aggregate.minStart = min(aggregate.minStart, effectiveStartCPU)
                 aggregate.maxEnd = max(aggregate.maxEnd, segment.endCPU)
-                aggregate.cpuTicks &+= segment.cpuTicks
+                aggregate.cpuTicks &+= effectiveTicks
                 byOwner[owner] = aggregate
             }
         }
@@ -246,6 +262,7 @@ final class EnergyMonitor {
                 guard self.isRunning, sampleID > self.appliedSampleID else { return }
                 self.isCollecting = false
                 self.appliedSampleID = sampleID
+                guard let sample else { return }
                 self.mergeSample(cpuNow: sample.cpuTimestamp,
                                  windowNow: sample.windowTimestamp,
                                  current: sample.ticks)
@@ -277,7 +294,7 @@ final class EnergyMonitor {
         }
     }
 
-    private func collectProcessTicks(regularApps: [RegularApp]) -> CollectedSample {
+    private func collectProcessTicks(regularApps: [RegularApp]) -> CollectedSample? {
         let cpuNow = mach_absolute_time()
         let windowNow = mach_continuous_time()
         let regularSet = Set(regularApps.map(\.pid))
@@ -285,14 +302,10 @@ final class EnergyMonitor {
         // The return value of proc_listallpids is a PID count, not a byte count.
         // Iterate nonzero entries instead of relying on that return-value convention.
         let count = proc_listallpids(nil, 0)
-        guard count > 0 else {
-            return CollectedSample(cpuTimestamp: cpuNow, windowTimestamp: windowNow, ticks: [:])
-        }
+        guard count > 0 else { return nil }
         var allPIDs = [pid_t](repeating: 0, count: Int(count) * 2)
         let returned = proc_listallpids(&allPIDs, Int32(allPIDs.count * MemoryLayout<pid_t>.size))
-        guard returned > 0 else {
-            return CollectedSample(cpuTimestamp: cpuNow, windowTimestamp: windowNow, ticks: [:])
-        }
+        guard returned > 0 else { return nil }
         let pids = allPIDs.filter { $0 > 0 }
 
         var ppidOf: [pid_t: pid_t] = [:]
@@ -363,12 +376,18 @@ final class EnergyMonitor {
             // 4. Bundle path fallback, only when unambiguous across same-bundle instances.
             if proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count)) > 0 {
                 let path = String(cString: pathBuffer)
-                let matches = regularApps.filter { app in
-                    app.bundlePrefixes.contains { path.hasPrefix($0) }
+                let scored: [(app: RegularApp, matchLen: Int)] = regularApps.compactMap { app in
+                    guard let len = app.bundlePrefixes.filter({ path.hasPrefix($0) }).map(\.count).max() else {
+                        return nil
+                    }
+                    return (app, len)
                 }
-                if matches.count == 1, let ownerKey = keyOf[matches[0].pid] {
-                    ownerCache[key] = .owned(ownerKey)
-                    return ownerKey
+                if let bestLen = scored.map(\.matchLen).max() {
+                    let bestMatches = scored.filter { $0.matchLen == bestLen }
+                    if bestMatches.count == 1, let ownerKey = keyOf[bestMatches[0].app.pid] {
+                        ownerCache[key] = .owned(ownerKey)
+                        return ownerKey
+                    }
                 }
             }
             ownerCache[key] = .unowned
@@ -422,7 +441,8 @@ final class EnergyMonitor {
                             retiredDeltas[next.owner, default: []].append(
                                 RetiredSegment(startCPU: prev.cpuTimestamp,
                                                endCPU: next.cpuTimestamp,
-                                               windowTimestamp: next.windowTimestamp,
+                                               startWindow: prev.windowTimestamp,
+                                               endWindow: next.windowTimestamp,
                                                cpuTicks: ticks)
                             )
                         }
@@ -438,7 +458,8 @@ final class EnergyMonitor {
                         retiredDeltas[sample.owner, default: []].append(
                             RetiredSegment(startCPU: sample.cpuTimestamp,
                                            endCPU: cpuNow,
-                                           windowTimestamp: sample.windowTimestamp,
+                                           startWindow: sample.windowTimestamp,
+                                           endWindow: windowNow,
                                            cpuTicks: ticks)
                         )
                     }
@@ -451,7 +472,7 @@ final class EnergyMonitor {
 
     private func pruneRetired(before cutoff: UInt64) {
         for (owner, segments) in retiredDeltas {
-            let kept = segments.filter { $0.windowTimestamp >= cutoff }
+            let kept = segments.filter { $0.endWindow >= cutoff }
             if kept.isEmpty {
                 retiredDeltas[owner] = nil
             } else {
