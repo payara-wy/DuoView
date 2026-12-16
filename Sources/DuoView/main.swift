@@ -36,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var lastShowCPU = AppSettings.shared.showCPU
     private var lastShowMemory = AppSettings.shared.showMemory
     private var lastShowHeavyApps = AppSettings.shared.showHeavyApps
+    private var lastBatteryState: Battery.State?
 
     private func buildMainMenu() {
         let main = NSMenu()
@@ -94,7 +95,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         meter.onChange = { [weak self] in self?.drawIcon(self?.monitor.snapshot ?? .init()) }
 
         subscription = monitor.$snapshot.sink { [weak self] snapshot in
-            self?.drawIcon(snapshot)
+            guard let self else { return }
+            if let state = snapshot.battery?.state {
+                if self.lastBatteryState == .onBattery, state != .onBattery {
+                    self.playLaunchAnimation()
+                }
+                self.lastBatteryState = state
+            }
+            self.drawIcon(snapshot)
         }
         settingsSubscription = AppSettings.shared.objectWillChange
             .receive(on: DispatchQueue.main)
