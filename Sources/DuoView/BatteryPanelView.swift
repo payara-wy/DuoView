@@ -40,7 +40,7 @@ struct BatteryPanelView: View {
             Text("电源：\(powerSourceText)")
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 5)
+        .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 7)
     }
 
     private var powerSourceText: String {
@@ -54,7 +54,7 @@ struct BatteryPanelView: View {
                 .padding(.horizontal, 8).padding(.bottom, 1)
             if heavyApps.isEmpty {
                 Text("无高能耗应用").foregroundStyle(.secondary)
-                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .padding(.horizontal, 16).padding(.vertical, 3)
             } else {
                 ForEach(heavyApps, id: \.pid) { app in
                     HStack(spacing: 10) {
@@ -62,7 +62,7 @@ struct BatteryPanelView: View {
                         Text(app.name).lineLimit(1).truncationMode(.tail)
                         Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 8).padding(.vertical, 2)
+                    .padding(.horizontal, 16).padding(.vertical, 2)
                 }
             }
         }
